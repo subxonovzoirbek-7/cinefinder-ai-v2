@@ -1,0 +1,100 @@
+# CineFinder AI — Render.com avtomatik deploy (Blueprint)
+# 1. https://render.com -> New -> Blueprint -> cinefinder-ai-v2 ni tanlang
+# 2. So'ralgan maxfiy qiymatlarni (TELEGRAM_BOT_TOKEN, ADMIN_TELEGRAM_ID, GEMINI_API_KEY) kiriting
+
+services:
+  - type: web
+    name: cinefinder-api
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 4000
+      - key: DATABASE_URL
+        fromDatabase:
+          name: cinefinder-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: cinefinder-redis
+          property: connectionString
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_BOT_USERNAME
+        sync: false
+      - key: ADMIN_TELEGRAM_ID
+        sync: false
+      - key: ADMIN_TELEGRAM_USERNAME
+        value: zoirbek7
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: TMDB_API_KEY
+        sync: false
+      - key: PUBLIC_APP_URL
+        sync: false
+      - key: CORS_ORIGIN
+        sync: false
+
+  - type: worker
+    name: cinefinder-worker
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    dockerCommand: node dist/workers/worker.js
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: cinefinder-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: cinefinder-redis
+          property: connectionString
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+
+  - type: worker
+    name: cinefinder-bot
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    dockerCommand: node dist/bot.js
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: cinefinder-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: cinefinder-redis
+          property: connectionString
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: ADMIN_TELEGRAM_USERNAME
+        value: zoirbek7
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: TMDB_API_KEY
+        sync: false
+      - key: PUBLIC_APP_URL
+        sync: false
+
+  - type: redis
+    name: cinefinder-redis
+    ipAllowList: []
+    maxmemoryPolicy: noeviction
+
+databases:
+  - name: cinefinder-db
+    postgresMajorVersion: "16"
