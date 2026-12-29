@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildFallbackUserContent,
   classifyGeminiError,
   extractGeminiResponseText,
   extractJsonObject,
@@ -78,5 +79,32 @@ describe('Gemini response parsing helpers', () => {
     assert.equal(parseRetryAfterMs('2'), 2000);
     assert.equal(parseRetryAfterMs('30'), 6000);
     assert.equal(parseRetryAfterMs(null), null);
+  });
+
+  it('builds multimodal OpenAI-compatible payloads for image and video fallback', () => {
+    assert.equal(
+      buildFallbackUserContent({ modality: 'text', description: 'Kino tavsifi' }),
+      'Kino tavsifi'
+    );
+    const img = buildFallbackUserContent({
+      modality: 'image',
+      description: 'Kino rasmi',
+      cleanBase64: 'AAA',
+      mimeType: 'image/jpeg',
+    });
+    assert.deepEqual(img, [
+      { type: 'text', text: 'Kino rasmi' },
+      { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,AAA' } },
+    ]);
+    const vid = buildFallbackUserContent({
+      modality: 'video',
+      description: 'Kino videosi',
+      cleanBase64: 'BBB',
+      mimeType: 'video/mp4',
+    });
+    assert.deepEqual(vid, [
+      { type: 'text', text: 'Kino videosi' },
+      { type: 'video_url', video_url: { url: 'data:video/mp4;base64,BBB' } },
+    ]);
   });
 });

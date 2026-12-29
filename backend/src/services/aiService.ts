@@ -478,6 +478,27 @@ async function callGemini(input: {
   return lastResult;
 }
 
+export function buildFallbackUserContent(input: {
+  modality: SearchModality;
+  description: string;
+  cleanBase64?: string;
+  mimeType?: string;
+}): unknown {
+  if (input.modality === 'image' && input.cleanBase64 && input.mimeType) {
+    return [
+      { type: 'text', text: input.description || 'Bu rasmdagi kino yoki serialni aniqlang.' },
+      { type: 'image_url', image_url: { url: `data:${input.mimeType};base64,${input.cleanBase64}` } },
+    ];
+  }
+  if (input.modality === 'video' && input.cleanBase64 && input.mimeType) {
+    return [
+      { type: 'text', text: input.description || 'Bu videodagi kino yoki serialni aniqlang.' },
+      { type: 'video_url', video_url: { url: `data:${input.mimeType};base64,${input.cleanBase64}` } },
+    ];
+  }
+  return input.description;
+}
+
 async function callFallbackProvider(input: {
   modality: SearchModality;
   description: string;
@@ -498,15 +519,25 @@ async function callFallbackProvider(input: {
   }
 
   const cleanBase64 = sanitizeMediaBase64(input.mediaBase64);
-  const userContent: unknown =
-    input.modality === 'image' && cleanBase64 && input.mimeType
-      ? [
-          { type: 'text', text: input.description || 'Bu rasmdagi kino yoki serialni aniqlang.' },
-          { type: 'image_url', image_url: { url: `data:${input.mimeType};base64,${cleanBase64}` } },
-        ]
-      : input.description;
+  if (cleanBase64 && cleanBase64.length > MAX_INLINE_BASE64_CHARS) {
+    return {
+      found: false,
+      providerUsed: providerName,
+      latencyMs: 0,
+      error: 'Media fayl juda katta (maks 13 MB). Kichikroq rasm yoki video yuboring.',
+    };
+  }
 
-  const endpoint = `${env.FALLBACK_AI_BASE_URL!.replace(/\/$/, '')}/chat/completions`;
+  const userContent = buildFallbackUserContent({
+    modality: input.modality,
+    description: input.description,
+    cleanBase64,
+    mimeType: input.mimeType,
+  });
+
+  const baseUrl = env.FALLBACK_AI_BASE_URL!.replace(/\/$/, '');
+  const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
+  const timeoutMs = input.modality === 'video' ? 45_000 : 25_000;
   let lastLatencyMs = 0;
   let lastHttpStatus: number | undefined;
   let lastErrorCode = 'NETWORK_ERROR';
@@ -515,7 +546,7 @@ async function callFallbackProvider(input: {
   for (let attempt = 0; attempt <= 1; attempt++) {
     const start = Date.now();
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 25_000);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -553,8 +584,18 @@ async function callFallbackProvider(input: {
       }
 
       const data = (await res.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
+        error?: { message?: string; code?: number | string };
+        choices?: Array<{
+          message?: { content?: string };
+          error?: { message?: string };
+        }>;
       };
+      const bodyError = data.error?.message || data.choices?.[0]?.error?.message;
+      if (bodyError) {
+        lastErrorCode = 'PROVIDER_ERROR';
+        lastErrorMessage = String(bodyError).slice(0, 350);
+        break;
+      }
       const content = data.choices?.[0]?.message?.content ?? '';
       const parsed = extractJsonObject(content);
       if (!parsed) {

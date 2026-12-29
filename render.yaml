@@ -52,6 +52,10 @@ services:
         sync: false
       - key: FALLBACK_AI_MODEL
         sync: false
+      - key: FALLBACK_AI_SUPPORTS_IMAGE
+        sync: false
+      - key: FALLBACK_AI_SUPPORTS_VIDEO
+        sync: false
       - key: TMDB_API_KEY
         sync: false
       - key: PUBLIC_APP_URL
