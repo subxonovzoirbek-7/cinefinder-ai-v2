@@ -1,0 +1,5 @@
+# Domen nomingizni quyidagi qatorga yozing (masalan: app.sizningdomen.uz)
+{$PUBLIC_DOMAIN} {
+    encode gzip
+    reverse_proxy web:80
+}

@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none" role="img" aria-label="CineFinder AI App Icon">
+  <defs>
+    <radialGradient id="bgGrad" cx="30%" cy="22%" r="88%">
+      <stop offset="0%" stop-color="#141C3A"/>
+      <stop offset="48%" stop-color="#090D1F"/>
+      <stop offset="100%" stop-color="#03050C"/>
+    </radialGradient>
+    <radialGradient id="auroraPurple" cx="25%" cy="20%" r="55%">
+      <stop offset="0%" stop-color="#8B5CF6" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#8B5CF6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="auroraCyan" cx="78%" cy="82%" r="55%">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#22D3EE" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ringGrad" x1="96" y1="88" x2="416" y2="424" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A78BFA"/>
+      <stop offset="45%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+    <linearGradient id="playGrad" x1="186" y1="158" x2="352" y2="338" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="42%" stop-color="#C4B5FD"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+    <linearGradient id="playFacet" x1="210" y1="172" x2="340" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8B5CF6" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0.95"/>
+    </linearGradient>
+    <linearGradient id="lensHandle" x1="338" y1="338" x2="422" y2="422" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="12" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Deep midnight obsidian app icon canvas -->
+  <rect width="512" height="512" rx="116" fill="url(#bgGrad)"/>
+  <rect width="512" height="512" rx="116" fill="url(#auroraPurple)"/>
+  <rect width="512" height="512" rx="116" fill="url(#auroraCyan)"/>
+  <rect x="2" y="2" width="508" height="508" rx="114" stroke="url(#ringGrad)" stroke-opacity="0.22" stroke-width="4"/>
+
+  <!-- Subtle cinema viewfinder frame notches -->
+  <path d="M110 156V128C110 116.954 118.954 108 130 108H158" stroke="#A78BFA" stroke-opacity="0.5" stroke-width="10" stroke-linecap="round"/>
+  <path d="M354 108H382C393.046 108 402 116.954 402 128V156" stroke="#38BDF8" stroke-opacity="0.5" stroke-width="10" stroke-linecap="round"/>
+  <path d="M110 356V384C110 395.046 118.954 404 130 404H158" stroke="#6366F1" stroke-opacity="0.45" stroke-width="10" stroke-linecap="round"/>
+
+  <!-- Optical aperture + search lens ring (glow layer) -->
+  <circle cx="242" cy="242" r="118" stroke="url(#ringGrad)" stroke-width="22" opacity="0.28" filter="url(#glow)"/>
+  <!-- Precision open cinema lens ring -->
+  <path d="M326 326 A118 118 0 1 1 356 214" stroke="url(#ringGrad)" stroke-width="24" stroke-linecap="round"/>
+  <!-- Search lens handle fused as diagonal cinema beam -->
+  <path d="M332 332 L396 396" stroke="url(#lensHandle)" stroke-width="28" stroke-linecap="round"/>
+  <path d="M332 332 L396 396" stroke="#E0F2FE" stroke-opacity="0.35" stroke-width="6" stroke-linecap="round"/>
+
+  <!-- Inner dark glass disc -->
+  <circle cx="242" cy="242" r="88" fill="#070B18" fill-opacity="0.82"/>
+  <circle cx="242" cy="242" r="87" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="2"/>
+
+  <!-- Sculpted Play Prism (cinema + precision AI core) -->
+  <path d="M214 186 C214 176.2 224.8 170.3 233.1 175.6 L309.5 224.8 C317.1 229.7 317.1 240.9 309.5 245.8 L233.1 295 C224.8 300.3 214 294.4 214 284.6 Z" fill="url(#playFacet)" transform="translate(0, 7)"/>
+  <path d="M214 186 C214 176.2 224.8 170.3 233.1 175.6 L309.5 224.8 C317.1 229.7 317.1 240.9 309.5 245.8 L233.1 295 C224.8 300.3 214 294.4 214 284.6 Z" fill="url(#playGrad)" fill-opacity="0.96" transform="translate(0, 7)"/>
+  <!-- Internal facet line for sleek jewel/aperture depth -->
+  <path d="M218 190 L272 242 L218 294" fill="#FFFFFF" fill-opacity="0.22"/>
+
+  <!-- Minimal AI focal spark diamond sitting cleanly on upper-right rim gap -->
+  <path d="M358 148 C361 163 367 169 382 172 C367 175 361 181 358 196 C355 181 349 175 334 172 C349 169 355 163 358 148 Z" fill="#22D3EE" filter="url(#glow)"/>
+  <path d="M358 152 C360.5 164 366 169.5 378 172 C366 174.5 360.5 180 358 192 C355.5 180 350 174.5 338 172 C350 169.5 355.5 164 358 152 Z" fill="#ECFEFF"/>
+</svg>
