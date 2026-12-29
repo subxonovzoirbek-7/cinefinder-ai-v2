@@ -183,15 +183,47 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function buildTextCacheKey(description: string): string | null {
-  const normalized = description.toLowerCase().replace(/\s+/g, ' ').trim();
-  if (normalized.length < 4) return null;
-  const hash = crypto.createHash('sha256').update(normalized).digest('hex');
-  return `ai:movie:text:${hash}`;
+export function buildSearchCacheKey(input: {
+  modality: SearchModality;
+  description: string;
+  cleanBase64?: string;
+  cacheHint?: string;
+}): string | null {
+  if (input.modality === 'text') {
+    const normalized = input.description.toLowerCase().replace(/\s+/g, ' ').trim();
+    if (normalized.length < 4) return null;
+    const hash = crypto.createHash('sha256').update(normalized).digest('hex');
+    return `ai:movie:text:${hash}`;
+  }
+  const hint = input.cacheHint?.trim();
+  if (hint) {
+    const hash = crypto.createHash('sha256').update(`tg:${hint}`).digest('hex');
+    return `ai:movie:${input.modality}:${hash}`;
+  }
+  if (input.cleanBase64 && input.cleanBase64.length >= 32) {
+    const hash = crypto.createHash('sha256').update(input.cleanBase64).digest('hex');
+    return `ai:movie:${input.modality}:${hash}`;
+  }
+  return null;
+}
+
+export async function hasCachedMovieMedia(modality: 'image' | 'video', cacheHint?: string): Promise<boolean> {
+  if (!cacheHint?.trim()) return false;
+  const key = buildSearchCacheKey({ modality, description: '', cacheHint });
+  if (!key) return false;
+  const cached = await cacheGet<MovieIdentificationResult>(key);
+  return Boolean(cached && cached.found);
 }
 
 async function fetchTmdbPoster(title: string, year?: number): Promise<string | null> {
   if (!tmdbConfigured || !title.trim()) return null;
+  const normKey = `tmdb:poster:${crypto
+    .createHash('sha256')
+    .update(`${title.toLowerCase().trim()}:${year ?? ''}`)
+    .digest('hex')}`;
+  const cached = await cacheGet<{ url: string | null }>(normKey);
+  if (cached) return cached.url;
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5000);
   try {
@@ -201,7 +233,9 @@ async function fetchTmdbPoster(title: string, year?: number): Promise<string | n
     if (!res.ok) return null;
     const data = (await res.json()) as { results?: Array<{ poster_path?: string | null }> };
     const posterPath = data.results?.[0]?.poster_path;
-    return posterPath ? `https://image.tmdb.org/t/p/w500${posterPath}` : null;
+    const url = posterPath ? `https://image.tmdb.org/t/p/w500${posterPath}` : null;
+    await cacheSet(normKey, { url }, 7 * 24 * 60 * 60);
+    return url;
   } catch {
     return null;
   } finally {
@@ -663,6 +697,7 @@ export async function performUserMovieSearch(input: {
   description: string;
   mediaBase64?: string;
   mimeType?: string;
+  cacheHint?: string;
 }) {
   // Atomically check and reserve 1 search credit (daily quota first, then extra credits)
   const quotaCheck = await withTransaction(async (client) => {
@@ -715,9 +750,56 @@ export async function performUserMovieSearch(input: {
     error: 'AI xizmati hali sozlanmagan (GEMINI_API_KEY kerak)',
   };
 
-  // Save API quota by caching identical successful text searches for 24h in Redis
-  const textCacheKey = input.modality === 'text' ? buildTextCacheKey(input.description) : null;
-  const cachedResult = textCacheKey ? await cacheGet<MovieIdentificationResult>(textCacheKey) : null;
+  // Save API quota by caching identical successful text, image, and video searches for 24h in Redis
+  const cleanBase64 = sanitizeMediaBase64(input.mediaBase64);
+  const searchCacheKey = buildSearchCacheKey({
+    modality: input.modality,
+    description: input.description,
+    cleanBase64,
+    cacheHint: input.cacheHint,
+  });
+  let cachedResult = searchCacheKey ? await cacheGet<MovieIdentificationResult>(searchCacheKey) : null;
+
+  // Fallback to PostgreSQL for repeated text searches if Redis missed/evicted
+  if ((!cachedResult || !cachedResult.found) && input.modality === 'text' && input.description.trim().length >= 4) {
+    try {
+      const dbHit = await query<{
+        movie_title: string;
+        movie_year: number | null;
+        poster_url: string | null;
+        confidence: string | null;
+        ai_provider: string | null;
+      }>(
+        `SELECT movie_title, movie_year, poster_url, confidence::text, ai_provider
+         FROM movie_searches
+         WHERE search_type = 'text'
+           AND status = 'found'
+           AND movie_title IS NOT NULL
+           AND LOWER(TRIM(query_summary)) = LOWER(TRIM($1))
+           AND (confidence IS NULL OR confidence >= 50)
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [input.description.slice(0, 500)]
+      );
+      const row = dbHit.rows[0];
+      if (row?.movie_title) {
+        cachedResult = {
+          found: true,
+          movieTitle: row.movie_title,
+          movieYear: row.movie_year ?? undefined,
+          posterUrl: row.poster_url ?? undefined,
+          confidence: row.confidence ? Math.round(Number(row.confidence)) : undefined,
+          providerUsed: row.ai_provider ?? 'cache',
+          latencyMs: 1,
+        };
+        if (searchCacheKey) {
+          await cacheSet(searchCacheKey, cachedResult, TEXT_CACHE_TTL_SECONDS);
+        }
+      }
+    } catch {
+      // Non-fatal: continue to AI provider
+    }
+  }
 
   if (cachedResult && cachedResult.found) {
     result = { ...cachedResult, latencyMs: 1 };
@@ -727,13 +809,13 @@ export async function performUserMovieSearch(input: {
     if (!result.found && result.error && canFallbackHandle(input.modality)) {
       result = await callFallbackProvider(input);
     }
-    if (textCacheKey && result.found && result.movieTitle) {
-      await cacheSet(textCacheKey, result, TEXT_CACHE_TTL_SECONDS);
+    if (searchCacheKey && result.found && result.movieTitle) {
+      await cacheSet(searchCacheKey, result, TEXT_CACHE_TTL_SECONDS);
     }
   } else if (canFallbackHandle(input.modality)) {
     result = await callFallbackProvider(input);
-    if (textCacheKey && result.found && result.movieTitle) {
-      await cacheSet(textCacheKey, result, TEXT_CACHE_TTL_SECONDS);
+    if (searchCacheKey && result.found && result.movieTitle) {
+      await cacheSet(searchCacheKey, result, TEXT_CACHE_TTL_SECONDS);
     }
   }
 

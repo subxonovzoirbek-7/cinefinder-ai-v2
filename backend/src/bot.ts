@@ -8,8 +8,15 @@ import {
   sendTelegramPhoto,
 } from './services/telegramBotService.js';
 import { getPublicActiveAd } from './services/adsService.js';
-import { performUserMovieSearch } from './services/aiService.js';
+import { hasCachedMovieMedia, performUserMovieSearch } from './services/aiService.js';
 import { createSupportTicket } from './services/ticketsService.js';
+
+interface TgPhotoSize {
+  file_id: string;
+  file_unique_id?: string;
+  width?: number;
+  height?: number;
+}
 
 interface TgUpdate {
   update_id: number;
@@ -19,9 +26,28 @@ interface TgUpdate {
     chat: { id: number };
     text?: string;
     caption?: string;
-    photo?: Array<{ file_id: string }>;
-    video?: { file_id: string };
+    photo?: TgPhotoSize[];
+    video?: { file_id: string; file_unique_id?: string };
   };
+}
+
+const MAX_CONCURRENT_UPDATES = 5;
+const MAX_CONCURRENT_VIDEOS = 1;
+const MAX_VIDEO_BYTES = 10 * 1024 * 1024; // 10 MB cap to keep Render Free 512 MB RAM safe
+let activeUpdates = 0;
+let activeVideos = 0;
+
+function pickOptimalPhoto(photos: TgPhotoSize[]): TgPhotoSize {
+  if (photos.length <= 1) return photos[0];
+  // Pick the largest photo up to 1024px to cut RAM and AI tokens ~3-4x without losing movie recognition quality
+  const sized = photos.filter((p) => typeof p.width === 'number' && typeof p.height === 'number');
+  if (sized.length > 0) {
+    const mediumCandidates = sized.filter((p) => Math.max(p.width!, p.height!) <= 1024);
+    if (mediumCandidates.length > 0) {
+      return mediumCandidates[mediumCandidates.length - 1];
+    }
+  }
+  return photos[photos.length - 2];
 }
 
 async function ensureDbUser(from: NonNullable<TgUpdate['message']>['from']): Promise<string> {
@@ -125,75 +151,103 @@ async function handleUpdate(update: TgUpdate) {
 
   let mediaBase64: string | undefined;
   let mimeType: string | undefined;
+  let cacheHint: string | undefined;
+  let holdingVideoSlot = false;
 
-  if (modality === 'image' && msg.photo?.length) {
-    const bestPhoto = msg.photo[msg.photo.length - 1];
-    const downloaded = await downloadTelegramFileAsBase64(bestPhoto.file_id, 10 * 1024 * 1024);
-    if (!downloaded.ok) {
-      await sendTelegramMessage({ chatId: msg.chat.id, text: `⚠️ ${downloaded.error || 'Rasmni yuklab bo‘lmadi.'}` });
-      return;
-    }
-    mediaBase64 = downloaded.base64;
-    mimeType = downloaded.mimeType;
-  } else if (modality === 'video' && msg.video) {
-    // 13 MB raw binary ≈ 17.3 MB base64, safely inside Gemini inline_data 20 MB request cap
-    const downloaded = await downloadTelegramFileAsBase64(msg.video.file_id, 13 * 1024 * 1024);
-    if (!downloaded.ok) {
-      await sendTelegramMessage({ chatId: msg.chat.id, text: `⚠️ ${downloaded.error || 'Videoni yuklab bo‘lmadi (maks 13 MB).'}` });
-      return;
-    }
-    mediaBase64 = downloaded.base64;
-    mimeType = downloaded.mimeType;
-  }
-
-  await sendTelegramMessage({ chatId: msg.chat.id, text: '🔎 Sun’iy intellekt kinoni tahlil qilmoqda...' });
-
-  const result = await performUserMovieSearch({
-    dbUserId,
-    modality,
-    description: text || `${modality === 'image' ? 'Rasm' : 'Video'} yuborildi`,
-    mediaBase64,
-    mimeType,
-  });
-
-  if (!result.ok) {
-    await sendTelegramMessage({
-      chatId: msg.chat.id,
-      text: `⚠️ ${result.error || 'So‘rov bajarilmadi.'}`,
-    });
-    return;
-  }
-
-  const s = result.search!;
-  if (s.status === 'found') {
-    const titleSafe = escapeHtml(String(s.movie_title || ''));
-    const explanationSafe = result.explanationUz ? `\n${escapeHtml(result.explanationUz)}` : '';
-    const caption = `🎬 <b>Topilgan kino:</b> ${titleSafe}${s.movie_year ? ` (${s.movie_year})` : ''}\n${s.confidence ? `📊 Aniqlik: ${s.confidence}%\n` : ''}${explanationSafe}`;
-    if (s.poster_url) {
-      const photoRes = await sendTelegramPhoto({ chatId: msg.chat.id, photoUrl: String(s.poster_url), caption, parseMode: 'HTML' });
-      if (!photoRes.ok) {
-        console.error('[Bot] Poster yuborib bo‘lmadi, matn yuborilmoqda:', photoRes.error);
-        await sendTelegramMessage({ chatId: msg.chat.id, text: caption, parseMode: 'HTML' });
+  try {
+    if (modality === 'image' && msg.photo?.length) {
+      const optimalPhoto = pickOptimalPhoto(msg.photo);
+      cacheHint = optimalPhoto.file_unique_id;
+      const hit = await hasCachedMovieMedia('image', cacheHint);
+      if (!hit) {
+        const downloaded = await downloadTelegramFileAsBase64(optimalPhoto.file_id, 6 * 1024 * 1024);
+        if (!downloaded.ok) {
+          await sendTelegramMessage({ chatId: msg.chat.id, text: `⚠️ ${downloaded.error || 'Rasmni yuklab bo‘lmadi.'}` });
+          return;
+        }
+        mediaBase64 = downloaded.base64;
+        mimeType = downloaded.mimeType;
       }
+    } else if (modality === 'video' && msg.video) {
+      cacheHint = msg.video.file_unique_id;
+      const hit = await hasCachedMovieMedia('video', cacheHint);
+      if (!hit) {
+        if (activeVideos >= MAX_CONCURRENT_VIDEOS) {
+          await sendTelegramMessage({
+            chatId: msg.chat.id,
+            text: '⏳ Hozir boshqa video tahlil qilinmoqda. 10–15 soniyadan keyin qayta yuboring (yoki rasm/matn yuboring).',
+          });
+          return;
+        }
+        activeVideos += 1;
+        holdingVideoSlot = true;
+        const downloaded = await downloadTelegramFileAsBase64(msg.video.file_id, MAX_VIDEO_BYTES);
+        if (!downloaded.ok) {
+          await sendTelegramMessage({
+            chatId: msg.chat.id,
+            text: `⚠️ ${downloaded.error || 'Videoni yuklab bo‘lmadi (maks 10 MB).'}`,
+          });
+          return;
+        }
+        mediaBase64 = downloaded.base64;
+        mimeType = downloaded.mimeType;
+      }
+    }
+
+    await sendTelegramMessage({ chatId: msg.chat.id, text: '🔎 Sun’iy intellekt kinoni tahlil qilmoqda...' });
+
+    const result = await performUserMovieSearch({
+      dbUserId,
+      modality,
+      description: text || `${modality === 'image' ? 'Rasm' : 'Video'} yuborildi`,
+      mediaBase64,
+      mimeType,
+      cacheHint,
+    });
+
+    if (!result.ok) {
+      await sendTelegramMessage({
+        chatId: msg.chat.id,
+        text: `⚠️ ${result.error || 'So‘rov bajarilmadi.'}`,
+      });
+      return;
+    }
+
+    const s = result.search!;
+    if (s.status === 'found') {
+      const titleSafe = escapeHtml(String(s.movie_title || ''));
+      const explanationSafe = result.explanationUz ? `\n${escapeHtml(result.explanationUz)}` : '';
+      const caption = `🎬 <b>Topilgan kino:</b> ${titleSafe}${s.movie_year ? ` (${s.movie_year})` : ''}\n${s.confidence ? `📊 Aniqlik: ${s.confidence}%\n` : ''}${explanationSafe}`;
+      if (s.poster_url) {
+        const photoRes = await sendTelegramPhoto({ chatId: msg.chat.id, photoUrl: String(s.poster_url), caption, parseMode: 'HTML' });
+        if (!photoRes.ok) {
+          console.error('[Bot] Poster yuborib bo‘lmadi, matn yuborilmoqda:', photoRes.error);
+          await sendTelegramMessage({ chatId: msg.chat.id, text: caption, parseMode: 'HTML' });
+        }
+      } else {
+        const msgRes = await sendTelegramMessage({ chatId: msg.chat.id, text: caption, parseMode: 'HTML' });
+        if (!msgRes.ok) {
+          console.error('[Bot] Natija xabarini yuborish xatoligi:', msgRes.error);
+        }
+      }
+    } else if (s.status === 'not_found') {
+      await sendTelegramMessage({
+        chatId: msg.chat.id,
+        text: '😔 Afsuski, bu kino aniq topilmadi. Boshqa skrinshot yoki batafsilroq tavsif yuboring.',
+      });
     } else {
-      const msgRes = await sendTelegramMessage({ chatId: msg.chat.id, text: caption, parseMode: 'HTML' });
-      if (!msgRes.ok) {
-        console.error('[Bot] Natija xabarini yuborish xatoligi:', msgRes.error);
-      }
+      await sendTelegramMessage({
+        chatId: msg.chat.id,
+        text: `⚠️ Hozircha AI xizmati javob bermadi (${s.error_message || 'xatolik'}). Limitingiz qaytarildi.`,
+      });
     }
-  } else if (s.status === 'not_found') {
-    await sendTelegramMessage({
-      chatId: msg.chat.id,
-      text: '😔 Afsuski, bu kino aniq topilmadi. Boshqa skrinshot yoki batafsilroq tavsif yuboring.',
-    });
-  } else {
-    await sendTelegramMessage({
-      chatId: msg.chat.id,
-      text: `⚠️ Hozircha AI xizmati javob bermadi (${s.error_message || 'xatolik'}). Limitingiz qaytarildi.`,
-    });
-  }
 
-  await maybeSendActiveAd(msg.chat.id);
+    await maybeSendActiveAd(msg.chat.id);
+  } finally {
+    if (holdingVideoSlot) {
+      activeVideos = Math.max(0, activeVideos - 1);
+    }
+  }
 }
 
 async function runBot() {
@@ -203,7 +257,7 @@ async function runBot() {
     return;
   }
 
-  console.log('[Bot] CineFinder AI Telegram Bot polling rejimida ishga tushdi...');
+  console.log('[Bot] CineFinder AI Telegram Bot parallel polling rejimida ishga tushdi...');
   await callTelegramApi('deleteWebhook', { drop_pending_updates: false }).catch(() => undefined);
   const me = await callTelegramApi<{ username: string }>('getMe', {});
   if (me.ok && me.result) {
@@ -215,6 +269,12 @@ async function runBot() {
 
   while (true) {
     try {
+      // Backpressure so memory stays bounded on free-tier containers
+      if (activeUpdates >= MAX_CONCURRENT_UPDATES) {
+        await new Promise((r) => setTimeout(r, 150));
+        continue;
+      }
+
       const res = await callTelegramApi<TgUpdate[]>(
         'getUpdates',
         {
@@ -227,9 +287,14 @@ async function runBot() {
       if (res.ok && Array.isArray(res.result)) {
         for (const update of res.result) {
           offset = update.update_id + 1;
-          await handleUpdate(update).catch((err) => {
-            console.error('[Bot] Update xatoligi:', err instanceof Error ? err.message : err);
-          });
+          activeUpdates += 1;
+          void handleUpdate(update)
+            .catch((err) => {
+              console.error('[Bot] Update xatoligi:', err instanceof Error ? err.message : err);
+            })
+            .finally(() => {
+              activeUpdates = Math.max(0, activeUpdates - 1);
+            });
         }
       } else if (!res.ok) {
         console.error('[Bot] getUpdates xatoligi:', res.description);

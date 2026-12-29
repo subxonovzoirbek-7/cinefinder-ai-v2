@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildFallbackUserContent,
+  buildSearchCacheKey,
   classifyGeminiError,
   extractGeminiResponseText,
   extractJsonObject,
@@ -106,5 +107,27 @@ describe('Gemini response parsing helpers', () => {
       { type: 'text', text: 'Kino videosi' },
       { type: 'video_url', video_url: { url: 'data:video/mp4;base64,BBB' } },
     ]);
+  });
+
+  it('builds deterministic cache keys for text, Telegram media hints, and base64 payloads', () => {
+    const k1 = buildSearchCacheKey({ modality: 'text', description: '  Interstellar   2014 ' });
+    const k2 = buildSearchCacheKey({ modality: 'text', description: 'interstellar 2014' });
+    assert.ok(k1 && k1.startsWith('ai:movie:text:'));
+    assert.equal(k1, k2);
+    assert.equal(buildSearchCacheKey({ modality: 'text', description: 'abc' }), null);
+
+    const imgKey = buildSearchCacheKey({ modality: 'image', description: 'ignored', cacheHint: 'AgACAgIAAxk' });
+    assert.ok(imgKey && imgKey.startsWith('ai:movie:image:'));
+    assert.equal(
+      imgKey,
+      buildSearchCacheKey({ modality: 'image', description: 'different caption', cacheHint: 'AgACAgIAAxk' })
+    );
+
+    const vidHashKey = buildSearchCacheKey({
+      modality: 'video',
+      description: 'clip',
+      cleanBase64: 'A'.repeat(64),
+    });
+    assert.ok(vidHashKey && vidHashKey.startsWith('ai:movie:video:'));
   });
 });
