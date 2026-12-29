@@ -10,6 +10,8 @@ export class ApiError extends Error {
   }
 }
 
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+
 export async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
   const initData = getTelegramInitData();
   const headers = new Headers(options.headers || {});
@@ -20,7 +22,7 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
     headers.set('X-Telegram-Init-Data', initData);
   }
 
-  const res = await fetch(path, { ...options, headers });
+  const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
   const contentType = res.headers.get('content-type') || '';
   const data = contentType.includes('application/json') ? await res.json().catch(() => ({})) : {};
 
