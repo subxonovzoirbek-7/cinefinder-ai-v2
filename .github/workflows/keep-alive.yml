@@ -1,0 +1,31 @@
+name: Keep Render API Awake
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keep-alive
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Ping CineFinder API health endpoint
+        run: |
+          URL="https://cinefinder-api-1z66.onrender.com/api/health"
+          STATUS=$(curl -sS -o /tmp/health.json -w "%{http_code}" --retry 2 --retry-delay 5 --max-time 45 "$URL" || echo "000")
+          echo "HTTP status: $STATUS"
+          cat /tmp/health.json || true
+          echo ""
+          if [ "$STATUS" -ge 200 ] && [ "$STATUS" -lt 400 ]; then
+            echo "API awake and healthy."
+          else
+            echo "::warning::Health ping returned HTTP $STATUS"
+          fi
