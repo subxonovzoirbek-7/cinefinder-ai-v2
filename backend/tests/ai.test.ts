@@ -1,0 +1,82 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  classifyGeminiError,
+  extractGeminiResponseText,
+  extractJsonObject,
+  normalizeParsedMovie,
+  parseRetryAfterMs,
+  sanitizeMediaBase64,
+} from '../src/services/aiService.js';
+
+describe('Gemini response parsing helpers', () => {
+  it('filters out Gemini 3.x thought parts and joins text parts', () => {
+    const res = extractGeminiResponseText({
+      candidates: [
+        {
+          finishReason: 'STOP',
+          content: {
+            parts: [
+              { thought: true, text: 'Let me think about this movie...' },
+              { text: '{"found":true,"title":"Interstellar","year":2014,"confidence":95}' },
+            ],
+          },
+        },
+      ],
+    });
+    assert.equal(res.finishReason, 'STOP');
+    assert.equal(res.text, '{"found":true,"title":"Interstellar","year":2014,"confidence":95}');
+  });
+
+  it('captures safety blockReason cleanly', () => {
+    const res = extractGeminiResponseText({
+      promptFeedback: { blockReason: 'SAFETY' },
+      candidates: [],
+    });
+    assert.equal(res.blockReason, 'SAFETY');
+    assert.equal(res.text, '');
+  });
+
+  it('extracts JSON wrapped in markdown fences or prose', () => {
+    const fenced = '```json\n{"found": true, "title": "Inception", "year": "2010", "confidence": "92%"}\n```';
+    const obj = extractJsonObject(fenced);
+    assert.ok(obj);
+    const movie = normalizeParsedMovie(obj);
+    assert.equal(movie.found, true);
+    assert.equal(movie.movieTitle, 'Inception');
+    assert.equal(movie.movieYear, 2010);
+    assert.equal(movie.confidence, 92);
+
+    const prose = 'Mana javob: {"found":false,"explanation_uz":"Topilmadi"} rahmat';
+    const obj2 = extractJsonObject(prose);
+    assert.ok(obj2);
+    assert.equal(normalizeParsedMovie(obj2).found, false);
+  });
+
+  it('strips data URI prefix and whitespace from base64 media', () => {
+    assert.equal(sanitizeMediaBase64('data:image/jpeg;base64, ab cd\nef '), 'abcdef');
+    assert.equal(sanitizeMediaBase64('   '), undefined);
+  });
+
+  it('distinguishes daily quota exhaustion from per-minute rate limit', () => {
+    const daily = classifyGeminiError(429, '{"error":{"message":"Quota exceeded for GenerateRequestsPerDay"}}');
+    assert.equal(daily.code, 'DAILY_QUOTA_EXCEEDED');
+    assert.equal(daily.retryable, false);
+    assert.equal(daily.switchModel, true);
+
+    const rpm = classifyGeminiError(429, '{"error":{"message":"Rate limit exceeded per minute"}}');
+    assert.equal(rpm.code, 'RATE_LIMITED');
+    assert.equal(rpm.retryable, true);
+    assert.equal(rpm.switchModel, true);
+
+    const badReq = classifyGeminiError(400, '{"error":{"message":"Invalid argument"}}');
+    assert.equal(badReq.retryable, false);
+    assert.equal(badReq.switchModel, false);
+  });
+
+  it('caps Retry-After backoff at 6000 ms', () => {
+    assert.equal(parseRetryAfterMs('2'), 2000);
+    assert.equal(parseRetryAfterMs('30'), 6000);
+    assert.equal(parseRetryAfterMs(null), null);
+  });
+});

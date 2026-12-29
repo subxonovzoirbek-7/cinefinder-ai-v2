@@ -15,7 +15,9 @@ const envSchema = z.object({
   // Strictly server-side dev/test bypass disabled unless explicitly enabled outside production
   ALLOW_TEST_AUTH_SIGNATURE: z.enum(['true', 'false']).default('false'),
   GEMINI_API_KEY: z.string().optional().or(z.literal('')),
-  GEMINI_MODEL: z.string().default('gemini-2.0-flash'),
+  GEMINI_MODEL: z.string().default('gemini-3.5-flash-lite'),
+  GEMINI_FALLBACK_MODELS: z.string().default('gemini-2.5-flash-lite'),
+  GEMINI_MAX_RETRIES: z.coerce.number().int().min(0).max(3).default(2),
   GEMINI_DAILY_QUOTA_LIMIT: z.coerce.number().int().positive().default(1500),
   // Optional fallback provider ONLY enabled when explicitly configured with real endpoint & key
   FALLBACK_AI_NAME: z.string().optional().or(z.literal('')),
@@ -46,6 +48,13 @@ export const isProduction = env.NODE_ENV === 'production';
 export const adminTelegramId = env.ADMIN_TELEGRAM_ID ? env.ADMIN_TELEGRAM_ID.trim() : null;
 export const botTokenConfigured = Boolean(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_BOT_TOKEN.trim().length > 10);
 export const geminiConfigured = Boolean(env.GEMINI_API_KEY && env.GEMINI_API_KEY.trim().length > 10);
+export const geminiFallbackModels: string[] = Array.from(
+  new Set(
+    env.GEMINI_FALLBACK_MODELS.split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && s !== env.GEMINI_MODEL.trim())
+  )
+);
 export const tmdbConfigured = Boolean(env.TMDB_API_KEY && env.TMDB_API_KEY.trim().length > 10);
 export const fallbackAiConfigured = Boolean(
   env.FALLBACK_AI_API_KEY && env.FALLBACK_AI_BASE_URL && env.FALLBACK_AI_MODEL

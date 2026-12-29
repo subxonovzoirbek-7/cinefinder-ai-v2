@@ -1,6 +1,13 @@
-import { env, fallbackAiConfigured, geminiConfigured, tmdbConfigured } from '../config/env.js';
+import crypto from 'node:crypto';
+import {
+  env,
+  fallbackAiConfigured,
+  geminiConfigured,
+  geminiFallbackModels,
+  tmdbConfigured,
+} from '../config/env.js';
 import { query, withTransaction } from '../db/pool.js';
-import { cacheDel } from '../cache/redis.js';
+import { cacheDel, cacheGet, cacheSet } from '../cache/redis.js';
 
 export type SearchModality = 'image' | 'video' | 'text';
 
@@ -14,6 +21,173 @@ export interface MovieIdentificationResult {
   providerUsed: string | null;
   latencyMs: number;
   error?: string;
+}
+
+interface GeminiResponsePayload {
+  candidates?: Array<{
+    content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+    finishReason?: string;
+  }>;
+  promptFeedback?: {
+    blockReason?: string;
+  };
+}
+
+interface ParsedMovieFields {
+  found: boolean;
+  movieTitle?: string;
+  movieYear?: number;
+  confidence?: number;
+  explanationUz?: string;
+}
+
+const MAX_INLINE_BASE64_CHARS = 18_500_000; // ~13.8 MB binary, safely under Gemini's 20 MB request limit
+const TEXT_CACHE_TTL_SECONDS = 24 * 60 * 60;
+
+export function sanitizeMediaBase64(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const commaIdx = trimmed.indexOf(',');
+  const payload = trimmed.startsWith('data:') && commaIdx !== -1 ? trimmed.slice(commaIdx + 1) : trimmed;
+  const compact = payload.replace(/\s+/g, '');
+  return compact || undefined;
+}
+
+export function extractJsonObject(raw: string): Record<string, unknown> | null {
+  if (!raw) return null;
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  try {
+    const direct = JSON.parse(cleaned);
+    if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
+      return direct as Record<string, unknown>;
+    }
+  } catch {
+    // Fall through to brace extraction
+  }
+
+  const start = cleaned.indexOf('{');
+  const end = cleaned.lastIndexOf('}');
+  if (start === -1 || end <= start) return null;
+  try {
+    const sliced = JSON.parse(cleaned.slice(start, end + 1));
+    if (sliced && typeof sliced === 'object' && !Array.isArray(sliced)) {
+      return sliced as Record<string, unknown>;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function extractGeminiResponseText(data: GeminiResponsePayload): {
+  text: string;
+  finishReason?: string;
+  blockReason?: string;
+} {
+  const blockReason = data.promptFeedback?.blockReason;
+  const candidate = data.candidates?.[0];
+  const finishReason = candidate?.finishReason;
+  const parts = candidate?.content?.parts ?? [];
+  // Gemini 3.x models may include thought parts; exclude them so JSON parsing never fails
+  const nonThoughtTexts = parts
+    .filter((p) => !p.thought && typeof p.text === 'string' && p.text.trim().length > 0)
+    .map((p) => p.text!.trim());
+
+  return {
+    text: nonThoughtTexts.join('\n').trim(),
+    finishReason,
+    blockReason,
+  };
+}
+
+export function normalizeParsedMovie(parsed: Record<string, unknown>): ParsedMovieFields {
+  const title = typeof parsed.title === 'string' ? parsed.title.trim() : '';
+  const found = Boolean(parsed.found) && title.length > 0;
+
+  let movieYear: number | undefined;
+  if (typeof parsed.year === 'number' && Number.isFinite(parsed.year) && parsed.year >= 1888 && parsed.year <= 2100) {
+    movieYear = Math.trunc(parsed.year);
+  } else if (typeof parsed.year === 'string' && /^\d{4}$/.test(parsed.year.trim())) {
+    const y = Number(parsed.year.trim());
+    if (y >= 1888 && y <= 2100) movieYear = y;
+  }
+
+  let confidence: number | undefined;
+  if (typeof parsed.confidence === 'number' && Number.isFinite(parsed.confidence)) {
+    confidence = Math.max(0, Math.min(100, Math.round(parsed.confidence)));
+  } else if (typeof parsed.confidence === 'string' && parsed.confidence.trim() !== '') {
+    const c = Number(parsed.confidence.trim().replace('%', ''));
+    if (Number.isFinite(c)) confidence = Math.max(0, Math.min(100, Math.round(c)));
+  }
+
+  const explanationUz =
+    typeof parsed.explanation_uz === 'string' && parsed.explanation_uz.trim().length > 0
+      ? parsed.explanation_uz.trim()
+      : undefined;
+
+  return {
+    found,
+    movieTitle: title || undefined,
+    movieYear,
+    confidence,
+    explanationUz,
+  };
+}
+
+export function classifyGeminiError(
+  status: number,
+  bodyText: string
+): { code: string; retryable: boolean; switchModel: boolean } {
+  if (status === 429) {
+    const isDailyQuota = /perday|per day|daily|quota_exceeded|generate_requests_per_day/i.test(bodyText);
+    if (isDailyQuota) {
+      return { code: 'DAILY_QUOTA_EXCEEDED', retryable: false, switchModel: true };
+    }
+    return { code: 'RATE_LIMITED', retryable: true, switchModel: true };
+  }
+  if (status === 404) {
+    return { code: 'MODEL_NOT_FOUND', retryable: false, switchModel: true };
+  }
+  if (status === 500 || status === 502 || status === 503 || status === 504) {
+    return { code: `HTTP_${status}`, retryable: true, switchModel: true };
+  }
+  return { code: `HTTP_${status}`, retryable: false, switchModel: false };
+}
+
+export function parseRetryAfterMs(headerValue: string | null): number | null {
+  if (!headerValue) return null;
+  const seconds = Number(headerValue.trim());
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(6000, Math.round(seconds * 1000));
+  }
+  return null;
+}
+
+function extractGoogleApiErrorMessage(raw: string): string {
+  try {
+    const parsed = JSON.parse(raw) as { error?: { message?: string } };
+    if (parsed.error?.message) return parsed.error.message.slice(0, 350);
+  } catch {
+    // Return raw snippet below
+  }
+  return raw.slice(0, 350);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function buildTextCacheKey(description: string): string | null {
+  const normalized = description.toLowerCase().replace(/\s+/g, ' ').trim();
+  if (normalized.length < 4) return null;
+  const hash = crypto.createHash('sha256').update(normalized).digest('hex');
+  return `ai:movie:text:${hash}`;
 }
 
 async function fetchTmdbPoster(title: string, year?: number): Promise<string | null> {
@@ -72,13 +246,195 @@ export function canFallbackHandle(modality: SearchModality): boolean {
   return true;
 }
 
+async function callGeminiWithModel(
+  modelName: string,
+  input: {
+    modality: SearchModality;
+    description: string;
+    cleanBase64?: string;
+    mimeType?: string;
+  }
+): Promise<{ result: MovieIdentificationResult; switchModel: boolean }> {
+  const prompt = `CineFinder AI kino aniqlagich. Ma'lumot asosida kino/serialni aniqlang. Faqat JSON qaytaring:
+{"found":true/false,"title":"Kino nomi","year":2010,"confidence":0-100,"explanation_uz":"Qisqa o'zbekcha izoh"}
+Tur: ${input.modality}
+Tavsif: ${input.description || 'Media fayl'}`;
+
+  const parts: Array<Record<string, unknown>> = [{ text: prompt }];
+  if (input.cleanBase64 && input.mimeType) {
+    parts.push({
+      inline_data: {
+        mime_type: input.mimeType,
+        data: input.cleanBase64,
+      },
+    });
+  }
+
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent`;
+  const timeoutMs = input.modality === 'video' ? 45_000 : 25_000;
+  const maxRetries = env.GEMINI_MAX_RETRIES;
+
+  let lastLatencyMs = 0;
+  let lastHttpStatus: number | undefined;
+  let lastErrorCode = 'UNKNOWN_ERROR';
+  let lastErrorMessage = 'Gemini API javob bermadi';
+  let switchModel = true;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const start = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': env.GEMINI_API_KEY!,
+        },
+        body: JSON.stringify({
+          contents: [{ parts }],
+          generationConfig: {
+            temperature: 0.2,
+            maxOutputTokens: 384,
+            responseMimeType: 'application/json',
+          },
+        }),
+        signal: controller.signal,
+      });
+      lastLatencyMs = Date.now() - start;
+      lastHttpStatus = res.status;
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        const classified = classifyGeminiError(res.status, errText);
+        lastErrorCode = classified.code;
+        lastErrorMessage = extractGoogleApiErrorMessage(errText) || `HTTP ${res.status}`;
+        switchModel = classified.switchModel;
+
+        if (classified.retryable && attempt < maxRetries) {
+          const retryAfter = parseRetryAfterMs(res.headers.get('retry-after'));
+          const backoff = retryAfter ?? Math.round(1100 * Math.pow(2, attempt) + Math.random() * 350);
+          await sleep(backoff);
+          continue;
+        }
+        break;
+      }
+
+      const data = (await res.json()) as GeminiResponsePayload;
+      const extracted = extractGeminiResponseText(data);
+
+      if (extracted.blockReason) {
+        lastErrorCode = 'SAFETY_BLOCK';
+        lastErrorMessage = `Gemini so‘rovni blokladi: ${extracted.blockReason}`;
+        switchModel = false;
+        break;
+      }
+
+      if (!extracted.text) {
+        lastErrorCode = extracted.finishReason === 'MAX_TOKENS' ? 'MAX_TOKENS' : 'EMPTY_RESPONSE';
+        lastErrorMessage = `Gemini bo‘sh javob qaytardi (${extracted.finishReason || 'unknown'})`;
+        if (attempt < 1) {
+          await sleep(600);
+          continue;
+        }
+        switchModel = true;
+        break;
+      }
+
+      const parsed = extractJsonObject(extracted.text);
+      if (!parsed) {
+        lastErrorCode = 'PARSE_ERROR';
+        lastErrorMessage = `JSON tahlil xatoligi: ${extracted.text.slice(0, 180)}`;
+        if (attempt < 1) {
+          await sleep(500);
+          continue;
+        }
+        switchModel = true;
+        break;
+      }
+
+      const normalized = normalizeParsedMovie(parsed);
+      await logAiCall({
+        providerName: 'gemini',
+        modelName,
+        modality: input.modality,
+        success: true,
+        latencyMs: lastLatencyMs,
+        httpStatus: res.status,
+      });
+
+      return {
+        result: {
+          ...normalized,
+          providerUsed: 'gemini',
+          latencyMs: lastLatencyMs,
+        },
+        switchModel: false,
+      };
+    } catch (err) {
+      lastLatencyMs = Date.now() - start;
+      const isAbort = err instanceof Error && err.name === 'AbortError';
+      lastHttpStatus = undefined;
+      lastErrorCode = isAbort ? 'TIMEOUT' : 'NETWORK_ERROR';
+      lastErrorMessage = isAbort
+        ? `Gemini javob vaqti tugadi (${Math.round(timeoutMs / 1000)}s)`
+        : err instanceof Error
+          ? err.message
+          : 'Tarmoq xatoligi';
+      switchModel = true;
+
+      if (attempt < maxRetries && !isAbort) {
+        await sleep(Math.round(900 * Math.pow(2, attempt) + Math.random() * 250));
+        continue;
+      }
+      break;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  await logAiCall({
+    providerName: 'gemini',
+    modelName,
+    modality: input.modality,
+    success: false,
+    latencyMs: lastLatencyMs,
+    httpStatus: lastHttpStatus,
+    errorCode: lastErrorCode,
+    errorMessage: lastErrorMessage,
+  });
+
+  const friendlyError =
+    lastErrorCode === 'DAILY_QUOTA_EXCEEDED'
+      ? 'Gemini kunlik limiti tugadi'
+      : lastErrorCode === 'RATE_LIMITED'
+        ? 'Gemini vaqtincha band (429)'
+        : lastErrorCode === 'SAFETY_BLOCK'
+          ? 'Kontent xavfsizlik filtri sababli rad etildi'
+          : lastErrorCode === 'PARSE_ERROR'
+            ? 'Gemini javobini tahlil qilib bo‘lmadi'
+            : lastHttpStatus
+              ? `Gemini API xatolik (${lastHttpStatus})`
+              : lastErrorMessage;
+
+  return {
+    result: {
+      found: false,
+      providerUsed: 'gemini',
+      latencyMs: lastLatencyMs,
+      error: friendlyError,
+    },
+    switchModel,
+  };
+}
+
 async function callGemini(input: {
   modality: SearchModality;
   description: string;
   mediaBase64?: string;
   mimeType?: string;
 }): Promise<MovieIdentificationResult> {
-  const start = Date.now();
   if (!geminiConfigured) {
     return {
       found: false,
@@ -88,126 +444,50 @@ async function callGemini(input: {
     };
   }
 
-  const prompt = `Siz CineFinder AI kino aniqlash tizimisiz. Foydalanuvchi yuborgan ma'lumot asosida qaysi kino yoki serial ekanini aniqlang.
-Javobni faqat quyidagi JSON formatda qaytaring (boshqa matn yozmang):
-{"found": true/false, "title": "Kino nomi", "year": 2010, "confidence": 0-100, "explanation_uz": "Qisqa o'zbekcha izoh"}
-
-So'rov turi: ${input.modality}
-Tavsif: ${input.description || 'Media fayl yuborildi'}`;
-
-  const parts: Array<Record<string, unknown>> = [{ text: prompt }];
-  if (input.mediaBase64 && input.mimeType) {
-    parts.push({
-      inline_data: {
-        mime_type: input.mimeType,
-        data: input.mediaBase64,
-      },
-    });
-  }
-
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL)}:generateContent`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 30_000);
-
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': env.GEMINI_API_KEY!,
-      },
-      body: JSON.stringify({
-        contents: [{ parts }],
-        generationConfig: { temperature: 0.2, responseMimeType: 'application/json' },
-      }),
-      signal: controller.signal,
-    });
-    const latencyMs = Date.now() - start;
-
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      await logAiCall({
-        providerName: 'gemini',
-        modelName: env.GEMINI_MODEL,
-        modality: input.modality,
-        success: false,
-        latencyMs,
-        httpStatus: res.status,
-        errorCode: res.status === 429 ? 'QUOTA_EXCEEDED' : `HTTP_${res.status}`,
-        errorMessage: errText.slice(0, 400),
-      });
-      return {
-        found: false,
-        providerUsed: 'gemini',
-        latencyMs,
-        error: `Gemini API xatolik (${res.status})`,
-      };
-    }
-
-    const data = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  const cleanBase64 = sanitizeMediaBase64(input.mediaBase64);
+  if (cleanBase64 && cleanBase64.length > MAX_INLINE_BASE64_CHARS) {
+    return {
+      found: false,
+      providerUsed: 'gemini',
+      latencyMs: 0,
+      error: 'Media fayl juda katta (maks 13 MB). Kichikroq rasm yoki video yuboring.',
     };
-    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
-    await logAiCall({
-      providerName: 'gemini',
-      modelName: env.GEMINI_MODEL,
-      modality: input.modality,
-      success: true,
-      latencyMs,
-      httpStatus: res.status,
-    });
-
-    try {
-      const parsed = JSON.parse(rawText) as {
-        found?: boolean;
-        title?: string;
-        year?: number;
-        confidence?: number;
-        explanation_uz?: string;
-      };
-      return {
-        found: Boolean(parsed.found && parsed.title),
-        movieTitle: parsed.title || undefined,
-        movieYear: typeof parsed.year === 'number' ? parsed.year : undefined,
-        confidence: typeof parsed.confidence === 'number' ? parsed.confidence : undefined,
-        explanationUz: parsed.explanation_uz || undefined,
-        providerUsed: 'gemini',
-        latencyMs,
-      };
-    } catch {
-      return {
-        found: false,
-        providerUsed: 'gemini',
-        latencyMs,
-        error: 'Gemini javobini tahlil qilib bo‘lmadi',
-      };
-    }
-  } catch (err) {
-    const latencyMs = Date.now() - start;
-    const msg = err instanceof Error ? err.message : 'Tarmoq xatoligi';
-    await logAiCall({
-      providerName: 'gemini',
-      modelName: env.GEMINI_MODEL,
-      modality: input.modality,
-      success: false,
-      latencyMs,
-      errorCode: 'NETWORK_ERROR',
-      errorMessage: msg,
-    });
-    return { found: false, providerUsed: 'gemini', latencyMs, error: msg };
-  } finally {
-    clearTimeout(timer);
   }
+
+  const modelsToTry = [env.GEMINI_MODEL.trim(), ...geminiFallbackModels];
+  let lastResult: MovieIdentificationResult = {
+    found: false,
+    providerUsed: 'gemini',
+    latencyMs: 0,
+    error: 'Gemini API javob bermadi',
+  };
+
+  for (const modelName of modelsToTry) {
+    const attempt = await callGeminiWithModel(modelName, {
+      modality: input.modality,
+      description: input.description,
+      cleanBase64,
+      mimeType: input.mimeType,
+    });
+    if (!attempt.result.error || !attempt.switchModel) {
+      return attempt.result;
+    }
+    lastResult = attempt.result;
+  }
+
+  return lastResult;
 }
 
 async function callFallbackProvider(input: {
   modality: SearchModality;
   description: string;
+  mediaBase64?: string;
+  mimeType?: string;
 }): Promise<MovieIdentificationResult> {
-  const start = Date.now();
   const providerName = env.FALLBACK_AI_NAME || 'fallback_ai';
+  const modelName = env.FALLBACK_AI_MODEL || 'unknown';
 
-  // Strict capability check: NEVER send image/video to a text-only fallback model
+  // Strict capability check: NEVER send unsupported media to fallback model
   if (!canFallbackHandle(input.modality)) {
     return {
       found: false,
@@ -217,89 +497,120 @@ async function callFallbackProvider(input: {
     };
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 25_000);
-  try {
-    const endpoint = `${env.FALLBACK_AI_BASE_URL!.replace(/\/$/, '')}/chat/completions`;
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${env.FALLBACK_AI_API_KEY}`,
-      },
-      body: JSON.stringify({
-        model: env.FALLBACK_AI_MODEL,
-        messages: [
-          {
-            role: 'system',
-            content:
-              'Siz CineFinder AI. Kino nomini aniqlang va faqat JSON qaytaring: {"found":bool,"title":string,"year":number,"confidence":number,"explanation_uz":string}',
-          },
-          { role: 'user', content: input.description },
-        ],
-        temperature: 0.2,
-      }),
-      signal: controller.signal,
-    });
-    const latencyMs = Date.now() - start;
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
+  const cleanBase64 = sanitizeMediaBase64(input.mediaBase64);
+  const userContent: unknown =
+    input.modality === 'image' && cleanBase64 && input.mimeType
+      ? [
+          { type: 'text', text: input.description || 'Bu rasmdagi kino yoki serialni aniqlang.' },
+          { type: 'image_url', image_url: { url: `data:${input.mimeType};base64,${cleanBase64}` } },
+        ]
+      : input.description;
+
+  const endpoint = `${env.FALLBACK_AI_BASE_URL!.replace(/\/$/, '')}/chat/completions`;
+  let lastLatencyMs = 0;
+  let lastHttpStatus: number | undefined;
+  let lastErrorCode = 'NETWORK_ERROR';
+  let lastErrorMessage = 'Zaxira AI xatoligi';
+
+  for (let attempt = 0; attempt <= 1; attempt++) {
+    const start = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25_000);
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${env.FALLBACK_AI_API_KEY}`,
+        },
+        body: JSON.stringify({
+          model: modelName,
+          messages: [
+            {
+              role: 'system',
+              content:
+                'Siz CineFinder AI. Kino nomini aniqlang va faqat JSON qaytaring: {"found":bool,"title":string,"year":number,"confidence":number,"explanation_uz":string}',
+            },
+            { role: 'user', content: userContent },
+          ],
+          temperature: 0.2,
+          max_tokens: 300,
+        }),
+        signal: controller.signal,
+      });
+      lastLatencyMs = Date.now() - start;
+      lastHttpStatus = res.status;
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        lastErrorCode = res.status === 429 ? 'RATE_LIMITED' : `HTTP_${res.status}`;
+        lastErrorMessage = errText.slice(0, 350) || `HTTP ${res.status}`;
+        if ((res.status === 429 || res.status >= 500) && attempt < 1) {
+          await sleep(1000);
+          continue;
+        }
+        break;
+      }
+
+      const data = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const content = data.choices?.[0]?.message?.content ?? '';
+      const parsed = extractJsonObject(content);
+      if (!parsed) {
+        lastErrorCode = 'PARSE_ERROR';
+        lastErrorMessage = `Zaxira AI JSON xatosi: ${content.slice(0, 180)}`;
+        break;
+      }
+
+      const normalized = normalizeParsedMovie(parsed);
       await logAiCall({
         providerName,
-        modelName: env.FALLBACK_AI_MODEL || 'unknown',
+        modelName,
         modality: input.modality,
-        success: false,
-        latencyMs,
+        success: true,
+        latencyMs: lastLatencyMs,
         httpStatus: res.status,
-        errorCode: `HTTP_${res.status}`,
-        errorMessage: errText.slice(0, 400),
       });
-      return { found: false, providerUsed: providerName, latencyMs, error: `Zaxira AI xatoligi (${res.status})` };
+
+      return {
+        ...normalized,
+        providerUsed: providerName,
+        latencyMs: lastLatencyMs,
+      };
+    } catch (err) {
+      lastLatencyMs = Date.now() - start;
+      lastHttpStatus = undefined;
+      const isAbort = err instanceof Error && err.name === 'AbortError';
+      lastErrorCode = isAbort ? 'TIMEOUT' : 'NETWORK_ERROR';
+      lastErrorMessage = err instanceof Error ? err.message : 'Zaxira AI xatoligi';
+      if (!isAbort && attempt < 1) {
+        await sleep(800);
+        continue;
+      }
+      break;
+    } finally {
+      clearTimeout(timer);
     }
-    const data = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    const content = data.choices?.[0]?.message?.content ?? '';
-    await logAiCall({
-      providerName,
-      modelName: env.FALLBACK_AI_MODEL || 'unknown',
-      modality: input.modality,
-      success: true,
-      latencyMs,
-      httpStatus: res.status,
-    });
-    const parsed = JSON.parse(content) as {
-      found?: boolean;
-      title?: string;
-      year?: number;
-      confidence?: number;
-      explanation_uz?: string;
-    };
-    return {
-      found: Boolean(parsed.found && parsed.title),
-      movieTitle: parsed.title,
-      movieYear: parsed.year,
-      confidence: parsed.confidence,
-      explanationUz: parsed.explanation_uz,
-      providerUsed: providerName,
-      latencyMs,
-    };
-  } catch (err) {
-    const latencyMs = Date.now() - start;
-    const msg = err instanceof Error ? err.message : 'Zaxira AI xatoligi';
-    await logAiCall({
-      providerName,
-      modelName: env.FALLBACK_AI_MODEL || 'unknown',
-      modality: input.modality,
-      success: false,
-      latencyMs,
-      errorCode: 'NETWORK_ERROR',
-      errorMessage: msg,
-    });
-    return { found: false, providerUsed: providerName, latencyMs, error: msg };
-  } finally {
-    clearTimeout(timer);
   }
+
+  await logAiCall({
+    providerName,
+    modelName,
+    modality: input.modality,
+    success: false,
+    latencyMs: lastLatencyMs,
+    httpStatus: lastHttpStatus,
+    errorCode: lastErrorCode,
+    errorMessage: lastErrorMessage,
+  });
+
+  return {
+    found: false,
+    providerUsed: providerName,
+    latencyMs: lastLatencyMs,
+    error: lastHttpStatus ? `Zaxira AI xatoligi (${lastHttpStatus})` : lastErrorMessage,
+  };
 }
 
 /**
@@ -363,18 +674,31 @@ export async function performUserMovieSearch(input: {
     error: 'AI xizmati hali sozlanmagan (GEMINI_API_KEY kerak)',
   };
 
-  if (geminiConfigured) {
+  // Save API quota by caching identical successful text searches for 24h in Redis
+  const textCacheKey = input.modality === 'text' ? buildTextCacheKey(input.description) : null;
+  const cachedResult = textCacheKey ? await cacheGet<MovieIdentificationResult>(textCacheKey) : null;
+
+  if (cachedResult && cachedResult.found) {
+    result = { ...cachedResult, latencyMs: 1 };
+  } else if (geminiConfigured) {
     result = await callGemini(input);
-    // Only route to fallback if Gemini failed AND fallback supports the exact modality!
+    // Only route to external fallback if Gemini failed AND fallback supports the exact modality
     if (!result.found && result.error && canFallbackHandle(input.modality)) {
-      result = await callFallbackProvider({ modality: input.modality, description: input.description });
+      result = await callFallbackProvider(input);
+    }
+    if (textCacheKey && result.found && result.movieTitle) {
+      await cacheSet(textCacheKey, result, TEXT_CACHE_TTL_SECONDS);
     }
   } else if (canFallbackHandle(input.modality)) {
-    result = await callFallbackProvider({ modality: input.modality, description: input.description });
+    result = await callFallbackProvider(input);
+    if (textCacheKey && result.found && result.movieTitle) {
+      await cacheSet(textCacheKey, result, TEXT_CACHE_TTL_SECONDS);
+    }
   }
 
   const posterUrl =
-    result.found && result.movieTitle ? await fetchTmdbPoster(result.movieTitle, result.movieYear) : null;
+    result.posterUrl ||
+    (result.found && result.movieTitle ? await fetchTmdbPoster(result.movieTitle, result.movieYear) : null);
 
   const status = result.found ? 'found' : result.error ? 'failed' : 'not_found';
 
@@ -442,7 +766,8 @@ export async function runGeminiHealthCheck() {
     });
     const latencyMs = Date.now() - start;
     const ok = res.ok;
-    const errText = ok ? undefined : (await res.text().catch(() => '')).slice(0, 250);
+    const errRaw = ok ? '' : await res.text().catch(() => '');
+    const errText = ok ? undefined : extractGoogleApiErrorMessage(errRaw).slice(0, 250);
     await logAiCall({
       providerName: 'gemini',
       modelName: env.GEMINI_MODEL,
@@ -479,7 +804,7 @@ export async function runGeminiHealthCheck() {
 }
 
 export async function getAiMonitoringOverview() {
-  const [dailyStatsRes, recentErrorsRes, settingsRes] = await Promise.all([
+  const [dailyStatsRes, lastHealthRes, recentErrorsRes, settingsRes] = await Promise.all([
     query<{
       provider_name: string;
       total_calls: string;
@@ -487,7 +812,6 @@ export async function getAiMonitoringOverview() {
       failed_calls: string;
       avg_latency_ms: string;
       last_call_at: string;
-      last_success: boolean;
     }>(
       `SELECT
          provider_name,
@@ -495,11 +819,24 @@ export async function getAiMonitoringOverview() {
          COUNT(*) FILTER (WHERE success = TRUE)::text AS success_calls,
          COUNT(*) FILTER (WHERE success = FALSE)::text AS failed_calls,
          COALESCE(AVG(latency_ms), 0)::int::text AS avg_latency_ms,
-         MAX(created_at)::text AS last_call_at,
-         (SELECT success FROM ai_provider_logs l2 WHERE l2.provider_name = l1.provider_name ORDER BY created_at DESC LIMIT 1) AS last_success
-       FROM ai_provider_logs l1
+         MAX(created_at)::text AS last_call_at
+       FROM ai_provider_logs
        WHERE created_at >= CURRENT_DATE
+         AND modality <> 'healthcheck'
        GROUP BY provider_name`
+    ),
+    query<{
+      provider_name: string;
+      last_success: boolean;
+      last_call_at: string;
+    }>(
+      `SELECT DISTINCT ON (provider_name)
+         provider_name,
+         success AS last_success,
+         created_at::text AS last_call_at
+       FROM ai_provider_logs
+       WHERE created_at >= CURRENT_DATE
+       ORDER BY provider_name, created_at DESC`
     ),
     query(
       `SELECT id::text, provider_name, model_name, modality, http_status, error_code, error_message, latency_ms, created_at
@@ -513,24 +850,27 @@ export async function getAiMonitoringOverview() {
 
   const warnThreshold = Number(settingsRes.rows[0]?.value_json ?? 0.8);
   const geminiStats = dailyStatsRes.rows.find((r) => r.provider_name === 'gemini');
+  const geminiLast = lastHealthRes.rows.find((r) => r.provider_name === 'gemini');
   const fallbackName = env.FALLBACK_AI_NAME || 'fallback_ai';
   const fallbackStats = dailyStatsRes.rows.find((r) => r.provider_name === fallbackName);
+  const fallbackLast = lastHealthRes.rows.find((r) => r.provider_name === fallbackName);
 
   const geminiCallsToday = Number(geminiStats?.total_calls ?? 0);
+  const geminiErrorsToday = Number(geminiStats?.failed_calls ?? 0);
   const quotaRatio = env.GEMINI_DAILY_QUOTA_LIMIT > 0 ? geminiCallsToday / env.GEMINI_DAILY_QUOTA_LIMIT : 0;
 
   const geminiStatus = !geminiConfigured
     ? 'not_configured'
-    : geminiStats
-      ? geminiStats.last_success
+    : geminiLast
+      ? geminiLast.last_success
         ? 'healthy'
         : 'error'
       : 'configured_idle';
 
   const fallbackStatus = !fallbackAiConfigured
     ? 'not_configured'
-    : fallbackStats
-      ? fallbackStats.last_success
+    : fallbackLast
+      ? fallbackLast.last_success
         ? 'healthy'
         : 'error'
       : 'configured_idle';
@@ -556,6 +896,12 @@ export async function getAiMonitoringOverview() {
       messageUz: `Gemini kunlik limiti ${Math.round(quotaRatio * 100)}% ga yetdi (${geminiCallsToday} / ${env.GEMINI_DAILY_QUOTA_LIMIT}).`,
     });
   }
+  if (geminiConfigured && geminiCallsToday >= 5 && geminiErrorsToday / geminiCallsToday >= 0.3) {
+    alerts.push({
+      level: 'warning',
+      messageUz: `Gemini xatolik darajasi yuqori: ${geminiCallsToday} ta so‘rovdan ${geminiErrorsToday} tasi xato (${Math.round((geminiErrorsToday / geminiCallsToday) * 100)}%).`,
+    });
+  }
 
   return {
     providers: [
@@ -570,9 +916,9 @@ export async function getAiMonitoringOverview() {
         dailyQuotaLimit: env.GEMINI_DAILY_QUOTA_LIMIT,
         quotaUsagePercent: Number((quotaRatio * 100).toFixed(1)),
         successCount: Number(geminiStats?.success_calls ?? 0),
-        errorCount: Number(geminiStats?.failed_calls ?? 0),
+        errorCount: geminiErrorsToday,
         avgLatencyMs: Number(geminiStats?.avg_latency_ms ?? 0),
-        lastCallAt: geminiStats?.last_call_at ?? null,
+        lastCallAt: geminiStats?.last_call_at ?? geminiLast?.last_call_at ?? null,
       },
       {
         name: fallbackName,
@@ -591,7 +937,7 @@ export async function getAiMonitoringOverview() {
         successCount: Number(fallbackStats?.success_calls ?? 0),
         errorCount: Number(fallbackStats?.failed_calls ?? 0),
         avgLatencyMs: Number(fallbackStats?.avg_latency_ms ?? 0),
-        lastCallAt: fallbackStats?.last_call_at ?? null,
+        lastCallAt: fallbackStats?.last_call_at ?? fallbackLast?.last_call_at ?? null,
       },
     ],
     alerts,

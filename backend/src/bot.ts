@@ -42,11 +42,15 @@ async function ensureDbUser(from: NonNullable<TgUpdate['message']>['from']): Pro
   return res.rows[0].id;
 }
 
+function escapeHtml(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
 async function maybeSendActiveAd(chatId: number) {
   // Strictly respects global ads_enabled ON/OFF switch from DB/Redis!
   const ad = await getPublicActiveAd();
   if (!ad) return;
-  const text = `📢 <b>${ad.title}</b>\n\n${ad.body_text}`;
+  const text = `📢 <b>${escapeHtml(String(ad.title))}</b>\n\n${escapeHtml(String(ad.body_text))}`;
   const buttons = ad.target_url ? [{ text: 'Batafsil →', url: String(ad.target_url) }] : undefined;
   await sendTelegramMessage({ chatId, text, parseMode: 'HTML', buttons });
 }
@@ -132,9 +136,10 @@ async function handleUpdate(update: TgUpdate) {
     mediaBase64 = downloaded.base64;
     mimeType = downloaded.mimeType;
   } else if (modality === 'video' && msg.video) {
-    const downloaded = await downloadTelegramFileAsBase64(msg.video.file_id, 15 * 1024 * 1024);
+    // 13 MB raw binary ≈ 17.3 MB base64, safely inside Gemini inline_data 20 MB request cap
+    const downloaded = await downloadTelegramFileAsBase64(msg.video.file_id, 13 * 1024 * 1024);
     if (!downloaded.ok) {
-      await sendTelegramMessage({ chatId: msg.chat.id, text: `⚠️ ${downloaded.error || 'Videoni yuklab bo‘lmadi (maks 15 MB).'}` });
+      await sendTelegramMessage({ chatId: msg.chat.id, text: `⚠️ ${downloaded.error || 'Videoni yuklab bo‘lmadi (maks 13 MB).'}` });
       return;
     }
     mediaBase64 = downloaded.base64;
@@ -161,11 +166,20 @@ async function handleUpdate(update: TgUpdate) {
 
   const s = result.search!;
   if (s.status === 'found') {
-    const caption = `🎬 <b>Topilgan kino:</b> ${s.movie_title}${s.movie_year ? ` (${s.movie_year})` : ''}\n${s.confidence ? `📊 Aniqlik: ${s.confidence}%\n` : ''}${result.explanationUz ? `\n${result.explanationUz}` : ''}`;
+    const titleSafe = escapeHtml(String(s.movie_title || ''));
+    const explanationSafe = result.explanationUz ? `\n${escapeHtml(result.explanationUz)}` : '';
+    const caption = `🎬 <b>Topilgan kino:</b> ${titleSafe}${s.movie_year ? ` (${s.movie_year})` : ''}\n${s.confidence ? `📊 Aniqlik: ${s.confidence}%\n` : ''}${explanationSafe}`;
     if (s.poster_url) {
-      await sendTelegramPhoto({ chatId: msg.chat.id, photoUrl: String(s.poster_url), caption, parseMode: 'HTML' });
+      const photoRes = await sendTelegramPhoto({ chatId: msg.chat.id, photoUrl: String(s.poster_url), caption, parseMode: 'HTML' });
+      if (!photoRes.ok) {
+        console.error('[Bot] Poster yuborib bo‘lmadi, matn yuborilmoqda:', photoRes.error);
+        await sendTelegramMessage({ chatId: msg.chat.id, text: caption, parseMode: 'HTML' });
+      }
     } else {
-      await sendTelegramMessage({ chatId: msg.chat.id, text: caption, parseMode: 'HTML' });
+      const msgRes = await sendTelegramMessage({ chatId: msg.chat.id, text: caption, parseMode: 'HTML' });
+      if (!msgRes.ok) {
+        console.error('[Bot] Natija xabarini yuborish xatoligi:', msgRes.error);
+      }
     }
   } else if (s.status === 'not_found') {
     await sendTelegramMessage({
