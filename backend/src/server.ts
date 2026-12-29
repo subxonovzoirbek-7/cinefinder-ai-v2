@@ -63,6 +63,17 @@ async function bootstrap() {
     console.log(`[CineFinder AI API] Port ${env.PORT} da ishlamoqda (${env.NODE_ENV}).`);
   });
 
+  if (process.env.RUN_EMBEDDED_WORKER === 'true') {
+    import('./workers/worker.js').catch((err) => {
+      console.error('[Startup] Embedded worker xatoligi:', err instanceof Error ? err.message : err);
+    });
+  }
+  if (process.env.RUN_EMBEDDED_BOT === 'true') {
+    import('./bot.js').catch((err) => {
+      console.error('[Startup] Embedded bot xatoligi:', err instanceof Error ? err.message : err);
+    });
+  }
+
   const shutdown = async (signal: string) => {
     console.log(`[Shutdown] ${signal} qabul qilindi, xizmatlar yopilmoqda...`);
     clearInterval(maintInterval);
