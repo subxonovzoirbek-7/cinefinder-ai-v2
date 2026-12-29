@@ -60,16 +60,19 @@ async function handleUpdate(update: TgUpdate) {
 
   if (text.startsWith('/start')) {
     const keyboard: Array<Array<Record<string, unknown>>> = [];
-    if (env.PUBLIC_APP_URL) {
+    if (env.PUBLIC_APP_URL && env.PUBLIC_APP_URL.startsWith('https://')) {
       keyboard.push([{ text: '🎬 CineFinder AI ilovasini ochish', web_app: { url: env.PUBLIC_APP_URL } }]);
     }
     keyboard.push([{ text: '👨‍💻 Admin bilan bog‘lanish', url: `https://t.me/${env.ADMIN_TELEGRAM_USERNAME.replace(/^@/, '')}` }]);
 
-    await callTelegramApi('sendMessage', {
+    const sent = await callTelegramApi('sendMessage', {
       chat_id: msg.chat.id,
       text: BOT_START_MESSAGE,
       reply_markup: { inline_keyboard: keyboard },
     });
+    if (!sent.ok) {
+      console.error('[Bot] /start yuborish xatoligi:', sent.error_code, sent.description);
+    }
     return;
   }
 
@@ -187,15 +190,26 @@ async function runBot() {
   }
 
   console.log('[Bot] CineFinder AI Telegram Bot polling rejimida ishga tushdi...');
+  await callTelegramApi('deleteWebhook', { drop_pending_updates: false }).catch(() => undefined);
+  const me = await callTelegramApi<{ username: string }>('getMe', {});
+  if (me.ok && me.result) {
+    console.log(`[Bot] Ulangan bot: @${me.result.username}`);
+  } else {
+    console.error('[Bot] getMe xatoligi:', me.error_code, me.description);
+  }
   let offset = 0;
 
   while (true) {
     try {
-      const res = await callTelegramApi<TgUpdate[]>('getUpdates', {
-        offset,
-        timeout: 25,
-        allowed_updates: ['message'],
-      });
+      const res = await callTelegramApi<TgUpdate[]>(
+        'getUpdates',
+        {
+          offset,
+          timeout: 25,
+          allowed_updates: ['message'],
+        },
+        35_000
+      );
       if (res.ok && Array.isArray(res.result)) {
         for (const update of res.result) {
           offset = update.update_id + 1;

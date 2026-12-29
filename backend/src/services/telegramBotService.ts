@@ -25,7 +25,8 @@ function getApiBase(): string {
 
 export async function callTelegramApi<T = unknown>(
   method: string,
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  timeoutMs = 15_000
 ): Promise<{ ok: boolean; result?: T; description?: string; error_code?: number; parameters?: { retry_after?: number } }> {
   if (!botTokenConfigured) {
     return {
@@ -36,7 +37,7 @@ export async function callTelegramApi<T = unknown>(
   }
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 15_000);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(`${getApiBase()}/${method}`, {
       method: 'POST',
