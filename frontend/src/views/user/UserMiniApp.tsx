@@ -48,7 +48,14 @@ export function UserMiniApp({ session, toast, onReturnToAdmin }: Props) {
   const [description, setDescription] = useState('');
   const [mediaFile, setMediaFile] = useState<{ name: string; mimeType: string; base64: string; previewUrl: string } | null>(null);
   const [searching, setSearching] = useState(false);
-  const [lastResult, setLastResult] = useState<{ search: MovieSearchItem; explanationUz: string | null } | null>(null);
+  const [lastResult, setLastResult] = useState<{
+    search: MovieSearchItem;
+    originalTitle?: string | null;
+    mediaType?: string;
+    alternatives?: Array<{ title: string; originalTitle?: string; year?: number; confidence?: number }>;
+    explanationUz: string | null;
+  } | null>(null);
+  const [brokenPosterIds, setBrokenPosterIds] = useState<Record<string, boolean>>({});
 
   const [supportCategory, setSupportCategory] = useState<'support' | 'ad_inquiry'>('support');
   const [supportText, setSupportText] = useState('');
@@ -106,7 +113,13 @@ export function UserMiniApp({ session, toast, onReturnToAdmin }: Props) {
     setSearching(true);
     setLastResult(null);
     try {
-      const res = await apiRequest<{ search: MovieSearchItem; explanationUz: string | null }>('/api/user/search', {
+      const res = await apiRequest<{
+        search: MovieSearchItem;
+        originalTitle?: string | null;
+        mediaType?: string;
+        alternatives?: Array<{ title: string; originalTitle?: string; year?: number; confidence?: number }>;
+        explanationUz: string | null;
+      }>('/api/user/search', {
         method: 'POST',
         body: JSON.stringify({
           modality,
@@ -302,30 +315,101 @@ export function UserMiniApp({ session, toast, onReturnToAdmin }: Props) {
           </div>
 
           {lastResult && (
-            <div className="glass-card" style={{ padding: 16, display: 'flex', gap: 12, alignItems: 'flex-start' }}>
-              {lastResult.search.poster_url && (
-                <img
-                  src={lastResult.search.poster_url}
-                  alt={lastResult.search.movie_title || 'Kino posteri'}
-                  style={{ width: 68, height: 100, objectFit: 'cover', borderRadius: 10, flexShrink: 0 }}
-                />
-              )}
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, gap: 8 }}>
-                  <span style={{ fontWeight: 800, fontSize: 15.5 }}>
-                    {lastResult.search.movie_title || 'Natija'}
-                  </span>
-                  <span className={`badge ${lastResult.search.status === 'found' ? 'badge-emerald' : 'badge-amber'}`}>
-                    {lastResult.search.status === 'found' ? 'Topildi' : lastResult.search.status === 'failed' ? 'Xatolik' : 'Topilmadi'}
-                  </span>
+            <div className="glass-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ display: 'flex', gap: 13, alignItems: 'flex-start' }}>
+                {lastResult.search.poster_url && !brokenPosterIds[lastResult.search.id] ? (
+                  <img
+                    src={lastResult.search.poster_url}
+                    alt={lastResult.search.movie_title || 'Kino posteri'}
+                    onError={() =>
+                      setBrokenPosterIds((prev) => ({ ...prev, [lastResult.search.id]: true }))
+                    }
+                    style={{
+                      width: 84,
+                      height: 124,
+                      objectFit: 'cover',
+                      borderRadius: 12,
+                      flexShrink: 0,
+                      border: '1px solid rgba(167,139,250,0.35)',
+                    }}
+                  />
+                ) : (
+                  <div
+                    style={{
+                      width: 84,
+                      height: 124,
+                      borderRadius: 12,
+                      flexShrink: 0,
+                      background: 'linear-gradient(155deg, rgba(139,92,246,0.28), rgba(34,211,238,0.18))',
+                      border: '1px solid rgba(167,139,250,0.3)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <Film size={26} color="#c4b5fd" />
+                  </div>
+                )}
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 4, gap: 8 }}>
+                    <span style={{ fontWeight: 800, fontSize: 16, lineHeight: 1.25 }}>
+                      {lastResult.search.movie_title || 'Aniq topilmadi'}
+                      {lastResult.search.movie_year ? (
+                        <span style={{ color: 'var(--text-muted)', fontWeight: 600 }}> ({lastResult.search.movie_year})</span>
+                      ) : null}
+                    </span>
+                    <span className={`badge ${lastResult.search.status === 'found' ? 'badge-emerald' : lastResult.search.status === 'failed' ? 'badge-rose' : 'badge-amber'}`}>
+                      {lastResult.search.status === 'found' ? 'Topildi' : lastResult.search.status === 'failed' ? 'Xatolik' : 'Noaniq'}
+                    </span>
+                  </div>
+                  {lastResult.originalTitle &&
+                    lastResult.originalTitle.toLowerCase() !== (lastResult.search.movie_title || '').toLowerCase() && (
+                      <div style={{ fontSize: 12, color: '#67e8f9', marginBottom: 5 }}>{lastResult.originalTitle}</div>
+                    )}
+                  {lastResult.search.confidence !== null && lastResult.search.confidence !== undefined && (
+                    <div style={{ marginBottom: 6 }}>
+                      <span className="badge badge-cyan tabular">
+                        Aniqlik: {Math.round(Number(lastResult.search.confidence))}%
+                      </span>
+                    </div>
+                  )}
+                  {lastResult.explanationUz && (
+                    <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.45 }}>{lastResult.explanationUz}</p>
+                  )}
+                  {lastResult.search.error_message && (
+                    <p style={{ fontSize: 12.5, color: '#fda4af' }}>{lastResult.search.error_message}</p>
+                  )}
                 </div>
-                {lastResult.explanationUz && (
-                  <p style={{ fontSize: 13, color: 'var(--text-secondary)' }}>{lastResult.explanationUz}</p>
-                )}
-                {lastResult.search.error_message && (
-                  <p style={{ fontSize: 12.5, color: '#fda4af' }}>{lastResult.search.error_message}</p>
-                )}
               </div>
+
+              {lastResult.alternatives && lastResult.alternatives.length > 0 && (
+                <div style={{ borderTop: '1px solid var(--glass-border)', paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-muted)' }}>O‘xshash variantlar:</div>
+                  {lastResult.alternatives.map((alt, idx) => (
+                    <div
+                      key={`${alt.title}-${idx}`}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 8,
+                        fontSize: 12.5,
+                        padding: '6px 10px',
+                        borderRadius: 10,
+                        background: 'rgba(255,255,255,0.04)',
+                      }}
+                    >
+                      <span style={{ fontWeight: 600 }}>
+                        {alt.title}
+                        {alt.year ? <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}> ({alt.year})</span> : null}
+                      </span>
+                      {alt.confidence !== undefined && (
+                        <span className="badge badge-muted tabular">{alt.confidence}%</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -380,13 +464,44 @@ export function UserMiniApp({ session, toast, onReturnToAdmin }: Props) {
             </div>
           ) : (
             history.map((h) => (
-              <div key={h.id} className="glass-card" style={{ padding: 13 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                  <span style={{ fontWeight: 700 }}>{h.movie_title || 'Topilmagan'}</span>
-                  <span className="badge badge-violet">{searchTypeLabel(h.search_type)}</span>
+              <div key={h.id} className="glass-card" style={{ padding: 12, display: 'flex', gap: 11, alignItems: 'center' }}>
+                {h.poster_url && !brokenPosterIds[`h-${h.id}`] ? (
+                  <img
+                    src={h.poster_url}
+                    alt={h.movie_title || 'Kino posteri'}
+                    onError={() => setBrokenPosterIds((prev) => ({ ...prev, [`h-${h.id}`]: true }))}
+                    style={{ width: 48, height: 70, objectFit: 'cover', borderRadius: 9, flexShrink: 0 }}
+                  />
+                ) : (
+                  <div
+                    style={{
+                      width: 48,
+                      height: 70,
+                      borderRadius: 9,
+                      flexShrink: 0,
+                      background: 'rgba(139,92,246,0.16)',
+                      border: '1px solid rgba(167,139,250,0.28)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <Film size={18} color="#c4b5fd" />
+                  </div>
+                )}
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center' }}>
+                    <span style={{ fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {h.movie_title || 'Topilmagan'}
+                      {h.movie_year ? <span style={{ color: 'var(--text-muted)', fontWeight: 500 }}> ({h.movie_year})</span> : null}
+                    </span>
+                    <span className="badge badge-violet">{searchTypeLabel(h.search_type)}</span>
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {h.query_summary}
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 5 }}>{formatDateTime(h.created_at)}</div>
                 </div>
-                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 4 }}>{h.query_summary}</div>
-                <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 6 }}>{formatDateTime(h.created_at)}</div>
               </div>
             ))
           )}

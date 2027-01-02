@@ -4,20 +4,31 @@ import {
   fallbackAiConfigured,
   geminiConfigured,
   geminiFallbackModels,
-  tmdbConfigured,
 } from '../config/env.js';
 import { query, withTransaction } from '../db/pool.js';
 import { cacheDel, cacheGet, cacheSet } from '../cache/redis.js';
+import { lookupMoviePoster, type MovieMediaType } from './posterService.js';
 
 export type SearchModality = 'image' | 'video' | 'text';
+
+export interface MovieAlternative {
+  title: string;
+  originalTitle?: string;
+  year?: number;
+  confidence?: number;
+}
 
 export interface MovieIdentificationResult {
   found: boolean;
   movieTitle?: string;
+  originalTitle?: string;
   movieYear?: number;
+  mediaType?: MovieMediaType;
   posterUrl?: string;
+  posterSource?: 'tmdb' | 'imdb' | 'tvmaze' | 'wikipedia' | null;
   confidence?: number;
   explanationUz?: string;
+  alternatives?: MovieAlternative[];
   providerUsed: string | null;
   latencyMs: number;
   error?: string;
@@ -36,9 +47,32 @@ interface GeminiResponsePayload {
 interface ParsedMovieFields {
   found: boolean;
   movieTitle?: string;
+  originalTitle?: string;
   movieYear?: number;
+  mediaType?: MovieMediaType;
   confidence?: number;
   explanationUz?: string;
+  alternatives?: MovieAlternative[];
+}
+
+const MOVIE_ID_SYSTEM_INSTRUCTION = `Siz CineFinder AI — kino, serial, animatsion film va anime aniqlash bo‘yicha professional tahlilchisiz.
+
+QAT’IY QOIDALAR:
+1. Taxmin qilib mashhur kinolarni (Inception, Interstellar, Titanic, Avatar, The Matrix va h.k.) asossiz aytmang.
+2. Avval kadrdagi/videodagi yoki matndagi ANIQ belgilarni tahlil qiling:
+   - Aktyorlar yuz tuzilishi, yoshi, soch turmagi va ovozi/tiliga e’tibor bering.
+   - Kiyim, qurol, mashina, bino, muhit, rang gammasi (color grading), kadr sifati va davriga qarang.
+   - Subtitr, logotip, yozuv, kanal belgisi yoki dublyaj tilini o‘qing.
+   - Film qaysi davlatniki ekanini aniqlang: Hollywood, O‘zbek, Turk, Rus/SSSR, Koreys, Hind, Yevropa yoki Anime.
+   - Kino (movie), serial (tv) va anime (anime) ni bir-biridan farqlang.
+   - Remeyk va qismlarni (1-qism, 2-qism...) adashtirmang.
+3. Agar ishonch 55% dan past bo‘lsa yoki aniq asos bo‘lmasa, "found": false qiling va eng yaqin 2–3 ta nomzodni "alternatives" da bering.
+4. "original_title" maydoniga kino/serialning HAQIQIY xalqaro/inglizcha (yoki rasmiy original) nomini yozing — bu poster va bazadan tekshirish uchun muhim.
+5. "explanation_uz" maydonida qisqa va aniq o‘zbekcha izoh bering (aynan qaysi kadr/belgi asosida aniqlanganini yozing).
+6. Javobni FAQAT toza JSON formatida qaytaring, qo‘shimcha matn yoki markdown yozmang.`;
+
+function isGemini3OrNewer(modelName: string): boolean {
+  return /gemini-(?:[3-9]|\d{2})\b/i.test(modelName);
 }
 
 const MAX_INLINE_BASE64_CHARS = 18_500_000; // ~13.8 MB binary, safely under Gemini's 20 MB request limit
@@ -106,9 +140,45 @@ export function extractGeminiResponseText(data: GeminiResponsePayload): {
   };
 }
 
+function normalizeAlternatives(raw: unknown, primaryTitle?: string, primaryYear?: number): MovieAlternative[] {
+  if (!Array.isArray(raw)) return [];
+  const primaryLower = (primaryTitle || '').toLowerCase().trim();
+  const seen = new Set<string>();
+  const out: MovieAlternative[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const title = typeof obj.title === 'string' ? obj.title.trim() : '';
+    const originalTitle =
+      typeof obj.original_title === 'string' && obj.original_title.trim() ? obj.original_title.trim() : undefined;
+    let year: number | undefined;
+    if (typeof obj.year === 'number' && Number.isFinite(obj.year) && obj.year >= 1888 && obj.year <= 2100) {
+      year = Math.trunc(obj.year);
+    } else if (typeof obj.year === 'string' && /^\d{4}$/.test(obj.year.trim())) {
+      const y = Number(obj.year.trim());
+      if (y >= 1888 && y <= 2100) year = y;
+    }
+    const confidence =
+      typeof obj.confidence === 'number' && Number.isFinite(obj.confidence)
+        ? Math.max(0, Math.min(100, Math.round(obj.confidence)))
+        : undefined;
+    if (!title) continue;
+    const key = `${title.toLowerCase()}|${year ?? ''}`;
+    if (seen.has(key)) continue;
+    if (primaryLower && title.toLowerCase() === primaryLower && year === primaryYear) continue;
+    seen.add(key);
+    out.push({ title, originalTitle, year, confidence });
+    if (out.length >= 3) break;
+  }
+  return out;
+}
+
 export function normalizeParsedMovie(parsed: Record<string, unknown>): ParsedMovieFields {
   const title = typeof parsed.title === 'string' ? parsed.title.trim() : '';
-  const found = Boolean(parsed.found) && title.length > 0;
+  const originalTitle =
+    typeof parsed.original_title === 'string' && parsed.original_title.trim().length > 0
+      ? parsed.original_title.trim()
+      : undefined;
 
   let movieYear: number | undefined;
   if (typeof parsed.year === 'number' && Number.isFinite(parsed.year) && parsed.year >= 1888 && parsed.year <= 2100) {
@@ -126,17 +196,38 @@ export function normalizeParsedMovie(parsed: Record<string, unknown>): ParsedMov
     if (Number.isFinite(c)) confidence = Math.max(0, Math.min(100, Math.round(c)));
   }
 
+  const rawMedia = typeof parsed.media_type === 'string' ? parsed.media_type.toLowerCase().trim() : 'unknown';
+  const mediaType: MovieMediaType =
+    rawMedia === 'movie' || rawMedia === 'tv' || rawMedia === 'anime' ? rawMedia : 'unknown';
+
   const explanationUz =
     typeof parsed.explanation_uz === 'string' && parsed.explanation_uz.trim().length > 0
       ? parsed.explanation_uz.trim()
       : undefined;
 
+  const isClaimedFound = Boolean(parsed.found) && title.length > 0;
+  // Anti-hallucination gate: do not present low-confidence guesses (< 55%) as confirmed matches
+  const isConfidentEnough = confidence === undefined ? isClaimedFound : confidence >= 55;
+  const found = isClaimedFound && isConfidentEnough;
+
+  const altSource = [
+    ...(Array.isArray(parsed.alternatives) ? parsed.alternatives : []),
+    ...(Array.isArray(parsed.candidates) ? parsed.candidates : []),
+  ];
+  const alternatives = normalizeAlternatives(altSource, found ? title : undefined, found ? movieYear : undefined);
+  if (!found && isClaimedFound && !alternatives.some((a) => a.title.toLowerCase() === title.toLowerCase())) {
+    alternatives.unshift({ title, originalTitle, year: movieYear, confidence });
+  }
+
   return {
     found,
-    movieTitle: title || undefined,
-    movieYear,
+    movieTitle: found ? title : undefined,
+    originalTitle: found ? originalTitle : undefined,
+    movieYear: found ? movieYear : undefined,
+    mediaType,
     confidence,
     explanationUz,
+    alternatives: alternatives.slice(0, 3),
   };
 }
 
@@ -192,16 +283,16 @@ export function buildSearchCacheKey(input: {
   if (input.modality === 'text') {
     const normalized = input.description.toLowerCase().replace(/\s+/g, ' ').trim();
     if (normalized.length < 4) return null;
-    const hash = crypto.createHash('sha256').update(normalized).digest('hex');
+    const hash = crypto.createHash('sha256').update(`v2:${normalized}`).digest('hex');
     return `ai:movie:text:${hash}`;
   }
   const hint = input.cacheHint?.trim();
   if (hint) {
-    const hash = crypto.createHash('sha256').update(`tg:${hint}`).digest('hex');
+    const hash = crypto.createHash('sha256').update(`v2:tg:${hint}`).digest('hex');
     return `ai:movie:${input.modality}:${hash}`;
   }
   if (input.cleanBase64 && input.cleanBase64.length >= 32) {
-    const hash = crypto.createHash('sha256').update(input.cleanBase64).digest('hex');
+    const hash = crypto.createHash('sha256').update(`v2:${input.cleanBase64}`).digest('hex');
     return `ai:movie:${input.modality}:${hash}`;
   }
   return null;
@@ -215,32 +306,27 @@ export async function hasCachedMovieMedia(modality: 'image' | 'video', cacheHint
   return Boolean(cached && cached.found);
 }
 
-async function fetchTmdbPoster(title: string, year?: number): Promise<string | null> {
-  if (!tmdbConfigured || !title.trim()) return null;
-  const normKey = `tmdb:poster:${crypto
+async function resolvePosterCached(input: {
+  title: string;
+  originalTitle?: string;
+  year?: number;
+  mediaType?: MovieMediaType;
+}): Promise<{ posterUrl: string | null; matchedYear?: number; source: 'tmdb' | 'imdb' | 'tvmaze' | 'wikipedia' | null }> {
+  if (!input.title.trim()) return { posterUrl: null, source: null };
+  const normKey = `poster:v2:${crypto
     .createHash('sha256')
-    .update(`${title.toLowerCase().trim()}:${year ?? ''}`)
+    .update(`${(input.originalTitle || '').toLowerCase().trim()}|${input.title.toLowerCase().trim()}|${input.year ?? ''}|${input.mediaType ?? ''}`)
     .digest('hex')}`;
-  const cached = await cacheGet<{ url: string | null }>(normKey);
-  if (cached) return cached.url;
+  const cached = await cacheGet<{
+    posterUrl: string | null;
+    matchedYear?: number;
+    source: 'tmdb' | 'imdb' | 'tvmaze' | 'wikipedia' | null;
+  }>(normKey);
+  if (cached) return cached;
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
-  try {
-    const qs = new URLSearchParams({ api_key: env.TMDB_API_KEY!, query: title.trim() });
-    if (year && year > 1900 && year < 2100) qs.set('year', String(year));
-    const res = await fetch(`https://api.themoviedb.org/3/search/movie?${qs}`, { signal: controller.signal });
-    if (!res.ok) return null;
-    const data = (await res.json()) as { results?: Array<{ poster_path?: string | null }> };
-    const posterPath = data.results?.[0]?.poster_path;
-    const url = posterPath ? `https://image.tmdb.org/t/p/w500${posterPath}` : null;
-    await cacheSet(normKey, { url }, 7 * 24 * 60 * 60);
-    return url;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
+  const res = await lookupMoviePoster(input);
+  await cacheSet(normKey, res, res.posterUrl ? 7 * 24 * 60 * 60 : 6 * 60 * 60);
+  return res;
 }
 
 async function logAiCall(entry: {
@@ -289,10 +375,27 @@ async function callGeminiWithModel(
     mimeType?: string;
   }
 ): Promise<{ result: MovieIdentificationResult; switchModel: boolean }> {
-  const prompt = `CineFinder AI kino aniqlagich. Ma'lumot asosida kino/serialni aniqlang. Faqat JSON qaytaring:
-{"found":true/false,"title":"Kino nomi","year":2010,"confidence":0-100,"explanation_uz":"Qisqa o'zbekcha izoh"}
+  const prompt = `Quyidagi ma'lumot asosida qaysi kino, serial yoki anime ekanini aniqlang.
+Javobni AYNAN shu tartibdagi JSON formatda qaytaring (avval belgilarni tahlil qiling, keyin xulosa bering):
+{
+  "visual_clues": "Kadrdagi/matndagi aniq belgilar: aktyorlar, kiyim, muhit, yozuv, davr, syujet",
+  "media_type": "movie",
+  "candidates": [
+    {"title": "1-nomzod", "original_title": "Original English/Native Title", "year": 2010, "confidence": 85},
+    {"title": "2-nomzod", "original_title": "Original Title", "year": 2012, "confidence": 40}
+  ],
+  "found": true,
+  "title": "Eng aniq kino/serial nomi",
+  "original_title": "Original English/Native Title",
+  "year": 2010,
+  "confidence": 85,
+  "explanation_uz": "Nima uchun aynan shu kino ekani haqida 1-2 gaplik o'zbekcha izoh",
+  "alternatives": [
+    {"title": "Boshqa ehtimoliy kino", "original_title": "Original Title", "year": 2012, "confidence": 40}
+  ]
+}
 Tur: ${input.modality}
-Tavsif: ${input.description || 'Media fayl'}`;
+Tavsif: ${input.description || 'Media fayl yuborildi (izohsiz)'}`;
 
   const parts: Array<Record<string, unknown>> = [{ text: prompt }];
   if (input.cleanBase64 && input.mimeType) {
@@ -305,8 +408,17 @@ Tavsif: ${input.description || 'Media fayl'}`;
   }
 
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent`;
-  const timeoutMs = input.modality === 'video' ? 45_000 : 25_000;
+  const timeoutMs = input.modality === 'video' ? 45_000 : 28_000;
   const maxRetries = env.GEMINI_MAX_RETRIES;
+
+  const generationConfig: Record<string, unknown> = {
+    maxOutputTokens: 1024,
+    responseMimeType: 'application/json',
+  };
+  // Gemini 3+ and 4+ ignore/deprecate temperature; only send on older models
+  if (!isGemini3OrNewer(modelName)) {
+    generationConfig.temperature = 0.1;
+  }
 
   let lastLatencyMs = 0;
   let lastHttpStatus: number | undefined;
@@ -327,12 +439,9 @@ Tavsif: ${input.description || 'Media fayl'}`;
           'x-goog-api-key': env.GEMINI_API_KEY!,
         },
         body: JSON.stringify({
+          systemInstruction: { parts: [{ text: MOVIE_ID_SYSTEM_INSTRUCTION }] },
           contents: [{ parts }],
-          generationConfig: {
-            temperature: 0.2,
-            maxOutputTokens: 384,
-            responseMimeType: 'application/json',
-          },
+          generationConfig,
         }),
         signal: controller.signal,
       });
@@ -760,7 +869,7 @@ export async function performUserMovieSearch(input: {
   });
   let cachedResult = searchCacheKey ? await cacheGet<MovieIdentificationResult>(searchCacheKey) : null;
 
-  // Fallback to PostgreSQL for repeated text searches if Redis missed/evicted
+  // Fallback to PostgreSQL only for high-confidence (>= 70%) repeated text searches
   if ((!cachedResult || !cachedResult.found) && input.modality === 'text' && input.description.trim().length >= 4) {
     try {
       const dbHit = await query<{
@@ -776,7 +885,8 @@ export async function performUserMovieSearch(input: {
            AND status = 'found'
            AND movie_title IS NOT NULL
            AND LOWER(TRIM(query_summary)) = LOWER(TRIM($1))
-           AND (confidence IS NULL OR confidence >= 50)
+           AND confidence >= 70
+           AND created_at >= NOW() - INTERVAL '7 days'
          ORDER BY created_at DESC
          LIMIT 1`,
         [input.description.slice(0, 500)]
@@ -809,19 +919,29 @@ export async function performUserMovieSearch(input: {
     if (!result.found && result.error && canFallbackHandle(input.modality)) {
       result = await callFallbackProvider(input);
     }
-    if (searchCacheKey && result.found && result.movieTitle) {
+    if (searchCacheKey && result.found && result.movieTitle && (result.confidence === undefined || result.confidence >= 65)) {
       await cacheSet(searchCacheKey, result, TEXT_CACHE_TTL_SECONDS);
     }
   } else if (canFallbackHandle(input.modality)) {
     result = await callFallbackProvider(input);
-    if (searchCacheKey && result.found && result.movieTitle) {
+    if (searchCacheKey && result.found && result.movieTitle && (result.confidence === undefined || result.confidence >= 65)) {
       await cacheSet(searchCacheKey, result, TEXT_CACHE_TTL_SECONDS);
     }
   }
 
-  const posterUrl =
-    result.posterUrl ||
-    (result.found && result.movieTitle ? await fetchTmdbPoster(result.movieTitle, result.movieYear) : null);
+  const posterMatch = result.posterUrl
+    ? { posterUrl: result.posterUrl, matchedYear: result.movieYear, source: result.posterSource ?? null }
+    : result.found && result.movieTitle
+      ? await resolvePosterCached({
+          title: result.movieTitle,
+          originalTitle: result.originalTitle,
+          year: result.movieYear,
+          mediaType: result.mediaType,
+        })
+      : { posterUrl: null, matchedYear: undefined, source: null as null };
+
+  const posterUrl = posterMatch.posterUrl;
+  const verifiedYear = result.movieYear ?? posterMatch.matchedYear ?? null;
 
   const status = result.found ? 'found' : result.error ? 'failed' : 'not_found';
 
@@ -835,7 +955,7 @@ export async function performUserMovieSearch(input: {
       input.modality,
       input.description.slice(0, 500),
       result.movieTitle ?? null,
-      result.movieYear ?? null,
+      verifiedYear,
       posterUrl,
       result.confidence ?? null,
       status,
@@ -863,6 +983,10 @@ export async function performUserMovieSearch(input: {
   return {
     ok: true,
     search: insertRes.rows[0],
+    originalTitle: result.originalTitle ?? null,
+    mediaType: result.mediaType ?? 'unknown',
+    posterSource: posterMatch.source,
+    alternatives: result.alternatives ?? [],
     explanationUz: result.explanationUz ?? null,
     creditRefunded: status === 'failed',
   };

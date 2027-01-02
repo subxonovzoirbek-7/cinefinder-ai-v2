@@ -130,4 +130,40 @@ describe('Gemini response parsing helpers', () => {
     });
     assert.ok(vidHashKey && vidHashKey.startsWith('ai:movie:video:'));
   });
+
+  it('rejects low-confidence guesses as unconfirmed and keeps them as alternatives', () => {
+    const res = normalizeParsedMovie({
+      found: true,
+      title: 'Inception',
+      original_title: 'Inception',
+      year: 2010,
+      media_type: 'movie',
+      confidence: 35,
+      explanation_uz: 'Aniq emas',
+      alternatives: [{ title: 'Shutter Island', original_title: 'Shutter Island', year: 2010, confidence: 30 }],
+    });
+    assert.equal(res.found, false);
+    assert.equal(res.movieTitle, undefined);
+    assert.equal(res.alternatives?.[0]?.title, 'Inception');
+    assert.equal(res.alternatives?.[1]?.title, 'Shutter Island');
+
+    const confident = normalizeParsedMovie({
+      found: true,
+      title: 'Shum bola',
+      original_title: 'Shum bola',
+      year: 1978,
+      media_type: 'movie',
+      confidence: 88,
+      alternatives: [
+        { title: 'Shum bola', year: 1978, confidence: 88 },
+        { title: 'Mahallada duv-duv gap', year: 1960, confidence: 22 },
+      ],
+    });
+    assert.equal(confident.found, true);
+    assert.equal(confident.movieTitle, 'Shum bola');
+    assert.equal(confident.originalTitle, 'Shum bola');
+    assert.equal(confident.mediaType, 'movie');
+    assert.equal(confident.alternatives?.length, 1);
+    assert.equal(confident.alternatives?.[0]?.title, 'Mahallada duv-duv gap');
+  });
 });

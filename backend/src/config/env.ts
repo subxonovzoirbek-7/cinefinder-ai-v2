@@ -15,8 +15,8 @@ const envSchema = z.object({
   // Strictly server-side dev/test bypass disabled unless explicitly enabled outside production
   ALLOW_TEST_AUTH_SIGNATURE: z.enum(['true', 'false']).default('false'),
   GEMINI_API_KEY: z.string().optional().or(z.literal('')),
-  GEMINI_MODEL: z.string().default('gemini-3.5-flash-lite'),
-  GEMINI_FALLBACK_MODELS: z.string().default('gemini-2.5-flash-lite'),
+  GEMINI_MODEL: z.string().default('gemini-3.6-flash'),
+  GEMINI_FALLBACK_MODELS: z.string().default('gemini-3.8-flash,gemini-3.5-flash-lite,gemini-2.5-flash-lite'),
   GEMINI_MAX_RETRIES: z.coerce.number().int().min(0).max(3).default(2),
   GEMINI_DAILY_QUOTA_LIMIT: z.coerce.number().int().positive().default(1500),
   // Optional fallback provider ONLY enabled when explicitly configured with real endpoint & key

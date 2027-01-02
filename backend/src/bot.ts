@@ -214,10 +214,38 @@ async function handleUpdate(update: TgUpdate) {
     }
 
     const s = result.search!;
+    const formatAlternatives = () => {
+      const alts = result.alternatives ?? [];
+      if (alts.length === 0) return '';
+      const lines = alts.map((a, i) => {
+        const y = a.year ? ` (${a.year})` : '';
+        const c = a.confidence !== undefined ? ` — ${a.confidence}%` : '';
+        return `${i + 1}. <b>${escapeHtml(a.title)}</b>${y}${c}`;
+      });
+      return `\n\n🔎 <b>O‘xshash variantlar:</b>\n${lines.join('\n')}`;
+    };
+
     if (s.status === 'found') {
       const titleSafe = escapeHtml(String(s.movie_title || ''));
-      const explanationSafe = result.explanationUz ? `\n${escapeHtml(result.explanationUz)}` : '';
-      const caption = `🎬 <b>Topilgan kino:</b> ${titleSafe}${s.movie_year ? ` (${s.movie_year})` : ''}\n${s.confidence ? `📊 Aniqlik: ${s.confidence}%\n` : ''}${explanationSafe}`;
+      const origSafe =
+        result.originalTitle && result.originalTitle.toLowerCase() !== String(s.movie_title || '').toLowerCase()
+          ? `\n🌐 <b>Original nomi:</b> ${escapeHtml(result.originalTitle)}`
+          : '';
+      const typeLabel =
+        result.mediaType === 'tv'
+          ? '\n📺 <b>Turi:</b> Serial'
+          : result.mediaType === 'anime'
+            ? '\n🎌 <b>Turi:</b> Anime'
+            : '';
+      const confNum = s.confidence !== null && s.confidence !== undefined ? Number(s.confidence) : null;
+      const confLine = confNum !== null && Number.isFinite(confNum) ? `\n📊 <b>Aniqlik:</b> ${Math.round(confNum)}%` : '';
+      const explanationSafe = result.explanationUz ? `\n\n${escapeHtml(result.explanationUz)}` : '';
+      const altSafe = confNum === null || confNum < 90 ? formatAlternatives() : '';
+      const caption = `🎬 <b>Topilgan kino:</b> ${titleSafe}${s.movie_year ? ` (${s.movie_year})` : ''}${origSafe}${typeLabel}${confLine}${explanationSafe}${altSafe}`.slice(
+        0,
+        1020
+      );
+
       if (s.poster_url) {
         const photoRes = await sendTelegramPhoto({ chatId: msg.chat.id, photoUrl: String(s.poster_url), caption, parseMode: 'HTML' });
         if (!photoRes.ok) {
@@ -231,14 +259,21 @@ async function handleUpdate(update: TgUpdate) {
         }
       }
     } else if (s.status === 'not_found') {
+      const altSafe = formatAlternatives();
+      const explanationSafe = result.explanationUz ? `\n\n${escapeHtml(result.explanationUz)}` : '';
+      const msgText = altSafe
+        ? `🤔 Aniq tasdiqlay olmadim, lekin quyidagi variantlarga o‘xshaydi:${explanationSafe}${altSafe}\n\nBoshqa kadr yoki batafsilroq tavsif yuborsangiz aniqroq topaman.`
+        : '😔 Afsuski, bu kino aniq topilmadi. Boshqa skrinshot, aktyor/yozuv ko‘ringan kadr yoki batafsilroq tavsif yuboring.';
       await sendTelegramMessage({
         chatId: msg.chat.id,
-        text: '😔 Afsuski, bu kino aniq topilmadi. Boshqa skrinshot yoki batafsilroq tavsif yuboring.',
+        text: msgText,
+        parseMode: 'HTML',
       });
     } else {
       await sendTelegramMessage({
         chatId: msg.chat.id,
-        text: `⚠️ Hozircha AI xizmati javob bermadi (${s.error_message || 'xatolik'}). Limitingiz qaytarildi.`,
+        text: `⚠️ Hozircha AI xizmati javob bermadi (${escapeHtml(String(s.error_message || 'xatolik'))}). Limitingiz qaytarildi.`,
+        parseMode: 'HTML',
       });
     }
 
