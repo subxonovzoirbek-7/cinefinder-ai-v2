@@ -239,12 +239,26 @@ async function handleUpdate(update: TgUpdate) {
             : '';
       const confNum = s.confidence !== null && s.confidence !== undefined ? Number(s.confidence) : null;
       const confLine = confNum !== null && Number.isFinite(confNum) ? `\n📊 <b>Aniqlik:</b> ${Math.round(confNum)}%` : '';
-      const explanationSafe = result.explanationUz ? `\n\n${escapeHtml(result.explanationUz)}` : '';
+      const explanationRaw = result.explanationUz ? result.explanationUz.trim() : '';
       const altSafe = confNum === null || confNum < 90 ? formatAlternatives() : '';
-      const caption = `🎬 <b>Topilgan kino:</b> ${titleSafe}${s.movie_year ? ` (${s.movie_year})` : ''}${origSafe}${typeLabel}${confLine}${explanationSafe}${altSafe}`.slice(
-        0,
-        1020
-      );
+      const header = `🎬 <b>Topilgan kino:</b> ${titleSafe}${s.movie_year ? ` (${s.movie_year})` : ''}${origSafe}${typeLabel}${confLine}`;
+
+      let caption = header;
+      if (explanationRaw && caption.length + 2 + escapeHtml(explanationRaw).length <= 1020) {
+        caption += `\n\n${escapeHtml(explanationRaw)}`;
+      } else if (explanationRaw) {
+        const remaining = 1020 - caption.length - 5;
+        if (remaining > 20) {
+          let clipped = explanationRaw.slice(0, remaining);
+          while (clipped.length > 0 && caption.length + 2 + escapeHtml(clipped).length + 3 > 1020) {
+            clipped = clipped.slice(0, -10);
+          }
+          if (clipped.trim()) caption += `\n\n${escapeHtml(clipped.trim())}...`;
+        }
+      }
+      if (altSafe && caption.length + altSafe.length <= 1020) {
+        caption += altSafe;
+      }
 
       if (s.poster_url) {
         const photoRes = await sendTelegramPhoto({ chatId: msg.chat.id, photoUrl: String(s.poster_url), caption, parseMode: 'HTML' });

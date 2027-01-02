@@ -193,11 +193,9 @@ async function searchImdbSuggestion(
     if (best && best.score >= 78) break;
   }
 
-  // Only return a poster if it genuinely matches the identified title/year
-  // (or if we searched an exact localized title like Uzbek "Shum bola" whose English IMDb name differs,
-  // allow exact year match from top suggestion when year matches strictly).
-  if (!best) return null;
-  if (best.score < 32 && !(year && best.year === year)) return null;
+  // Only return a poster if it genuinely matches the identified title (or top localized match aligned by year).
+  // Never match an unrelated movie solely because the release year happens to be equal.
+  if (!best || best.score < 35) return null;
 
   return {
     posterUrl: best.img,
@@ -263,7 +261,9 @@ async function searchWikipediaImage(queryTitles: string[], year?: number): Promi
     };
   }>(`https://en.wikipedia.org/w/api.php?${qs}`, { 'User-Agent': 'CineFinderAI/1.0' });
 
-  const pages = Object.values(data?.query?.pages ?? {}).filter((p) => Boolean(p.thumbnail?.source));
+  const pages = Object.values(data?.query?.pages ?? {}).filter(
+    (p) => Boolean(p.thumbnail?.source) && /\.(jpe?g|png|webp)(\?|$)/i.test(p.thumbnail!.source!)
+  );
   if (pages.length === 0) return null;
 
   let best: { score: number; page: (typeof pages)[number] } | null = null;

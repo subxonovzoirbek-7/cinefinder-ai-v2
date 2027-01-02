@@ -412,7 +412,7 @@ Tavsif: ${input.description || 'Media fayl yuborildi (izohsiz)'}`;
   const maxRetries = env.GEMINI_MAX_RETRIES;
 
   const generationConfig: Record<string, unknown> = {
-    maxOutputTokens: 1024,
+    maxOutputTokens: 1200,
     responseMimeType: 'application/json',
   };
   // Gemini 3+ and 4+ ignore/deprecate temperature; only send on older models
@@ -702,13 +702,12 @@ async function callFallbackProvider(input: {
           messages: [
             {
               role: 'system',
-              content:
-                'Siz CineFinder AI. Kino nomini aniqlang va faqat JSON qaytaring: {"found":bool,"title":string,"year":number,"confidence":number,"explanation_uz":string}',
+              content: `${MOVIE_ID_SYSTEM_INSTRUCTION}\n\nJSON sxemasi:\n{"visual_clues":"...","media_type":"movie","found":true,"title":"Kino nomi","original_title":"Original English/Native Title","year":2010,"confidence":85,"explanation_uz":"Qisqa izoh","alternatives":[{"title":"...","original_title":"...","year":2012,"confidence":40}]}`,
             },
             { role: 'user', content: userContent },
           ],
-          temperature: 0.2,
-          max_tokens: 300,
+          temperature: 0.1,
+          max_tokens: 700,
         }),
         signal: controller.signal,
       });

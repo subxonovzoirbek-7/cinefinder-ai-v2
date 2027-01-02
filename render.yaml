@@ -39,9 +39,9 @@ services:
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL
-        value: gemini-3.5-flash-lite
+        value: gemini-3.6-flash
       - key: GEMINI_FALLBACK_MODELS
-        value: gemini-2.5-flash-lite
+        value: gemini-3.8-flash,gemini-3.5-flash-lite,gemini-2.5-flash-lite
       - key: GEMINI_DAILY_QUOTA_LIMIT
         value: "500"
       - key: FALLBACK_AI_NAME
